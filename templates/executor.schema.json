@@ -1,0 +1,20 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["summary", "files_changed", "commands_run", "tests_passed", "open_issues"],
+  "properties": {
+    "summary": {"type": "string", "description": "这一轮做了什么，3-6 句"},
+    "files_changed": {"type": "array", "items": {"type": "string"}},
+    "commands_run": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["command", "result"],
+        "properties": {"command": {"type": "string"}, "result": {"type": "string"}}
+      }
+    },
+    "tests_passed": {"type": "boolean"},
+    "open_issues": {"type": "array", "items": {"type": "string"}}
+  }
+}

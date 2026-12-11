@@ -1,0 +1,6 @@
+{"lead": {"type": "claude-code", "name": "Claude", "workdir": "/home/alice/proj", "fallback": {"type": "codex", "name": "Codex"}},
+ "agents": {
+  "gpu1": {"machine": "gpu1", "type": "codex", "role": "executor", "model": "model-a", "effort": "high", "max_running": 3, "cwd": "/data/bob/tmp", "fallback": ["agy-gpu1"]},
+  "agy-gpu1": {"machine": "gpu1", "type": "agy", "role": "reviewer", "model": null, "effort": null, "max_running": 2, "cwd": "/data/bob/.agent-hub/work/agy-gpu1", "fallback": ["gpu1", "rev"]},
+  "mac1": {"machine": "mac1", "type": "codex", "role": "executor", "model": null, "effort": null, "max_running": 2, "cwd": "/Users/carol/tmp"},
+  "rev": {"machine": "local", "type": "agy", "role": "reviewer", "model": null, "effort": null, "max_running": 2, "cwd": "/home/alice/.agent-hub/work/rev", "login_shell": false, "fallback": ["agy-gpu1"]}}}

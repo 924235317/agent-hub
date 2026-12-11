@@ -1,0 +1,28 @@
+{
+ "language": "中文",
+ "max_rounds": 3,
+ "lead_default": {"type": "claude-code", "name": "Claude"},
+ "agent_types": {
+  "codex": {"bin": "codex", "params": ["model", "effort"], "list_models": "codex debug models"},
+  "agy": {"bin": "agy", "params": ["model", "effort"], "list_models": "agy models"}
+ },
+ "roles": {
+  "reviewer": {
+   "rules": "templates/roles/reviewer.md",
+   "schema": "templates/reviewer.schema.json",
+   "agy": {"mode": "plan"},
+   "codex": {"sandbox": "read-only", "approval": "never"}
+  },
+  "executor": {
+   "rules": "templates/roles/executor.md",
+   "schema": "templates/executor.schema.json",
+   "codex": {"sandbox": "workspace-write", "approval": "never"},
+   "agy": {"mode": "accept-edits"}
+  }
+ },
+ "lead_types": {
+  "claude-code": {"instructions_file": "CLAUDE.md", "adapter": "templates/lead/claude-code.md", "hook": "claude-settings", "status": "supported"},
+  "codex": {"instructions_file": "AGENTS.md", "adapter": "templates/lead/codex.md", "hook": null, "status": "experimental"},
+  "agy": {"instructions_file": "AGENTS.md", "adapter": "templates/lead/agy.md", "hook": "agy-hooks-json", "status": "experimental"}
+ }
+}

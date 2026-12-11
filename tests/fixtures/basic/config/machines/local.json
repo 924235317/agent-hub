@@ -1,0 +1,2 @@
+{"connection": "local", "os": "linux", "user": "alice", "home": "/home/alice", "shell": "bash", "python": "3.11",
+ "has_timeout": true, "has_setsid": true, "proxy": null, "init": [], "notes": [], "max_running_total": null, "models": {}}

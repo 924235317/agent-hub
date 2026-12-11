@@ -1,0 +1,4 @@
+{"lead": {"type": "agy", "name": "Gemini", "workdir": "/home/alice/proj2"},
+ "agents": {
+  "gpu1": {"machine": "gpu1", "type": "codex", "role": "reviewer", "model": "model-a", "effort": "low", "max_running": 1, "cwd": "/data/bob/tmp"},
+  "rev": {"machine": "local", "type": "agy", "role": "executor", "model": "m-x", "effort": "high", "max_running": 1, "cwd": "/home/alice/.agent-hub/work/rev", "login_shell": true}}}

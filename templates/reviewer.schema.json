@@ -1,0 +1,22 @@
+{
+  "type": "object",
+  "required": ["verdict", "issues", "additions", "questions"],
+  "properties": {
+    "verdict": {"type": "string", "enum": ["approve", "revise"]},
+    "issues": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["severity", "where", "problem", "suggestion"],
+        "properties": {
+          "severity": {"type": "string", "enum": ["high", "med", "low"]},
+          "where": {"type": "string"},
+          "problem": {"type": "string"},
+          "suggestion": {"type": "string"}
+        }
+      }
+    },
+    "additions": {"type": "array", "items": {"type": "string"}},
+    "questions": {"type": "array", "items": {"type": "string"}}
+  }
+}

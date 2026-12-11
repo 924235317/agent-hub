@@ -1,0 +1,8 @@
+{"connection": "ssh", "ssh": "gpu1", "os": "linux", "user": "bob", "home": "/data/bob", "shell": "bash", "python": "3.10",
+ "has_timeout": true, "has_setsid": true,
+ "proxy": {"http": "http://127.0.0.1:8080", "all": "socks5://127.0.0.1:8080", "no_proxy": "localhost,example.internal"},
+ "init": [], "notes": ["外网出口需要在美国"], "hub_dir": "/data/bob/.agent-hub",
+ "mounts": {"work/gpu1": "/data/bob/workspace"},
+ "route": {"shell_cmd": "bash -lc", "tmp": "work/gpu1-tmp", "path_pattern": "work/gpu1\\b", "import_pattern": null},
+ "max_running_total": 4, "quota_threshold_percent": 5,
+ "models": {"codex": [{"id": "model-a", "efforts": ["low", "medium", "high", "ultra"]}]}}

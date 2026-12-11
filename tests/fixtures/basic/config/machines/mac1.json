@@ -1,0 +1,5 @@
+{"connection": "ssh", "ssh": "mac1", "os": "macos", "user": "carol", "home": "/Users/carol", "shell": "zsh", "python": "3.9",
+ "has_timeout": false, "has_setsid": false, "proxy": null, "init": ["[ -f ~/.zshrc ] && source ~/.zshrc >/dev/null 2>&1 || true"],
+ "notes": [], "hub_dir": "/Users/carol/.agent-hub", "mounts": {"work/mac1": "/Users/carol/workspace"},
+ "route": {"shell_cmd": "zsh -lic", "tmp": "work/mac1-tmp", "path_pattern": "work/mac1\\b", "import_pattern": null},
+ "max_running_total": null, "models": {}}

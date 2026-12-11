@@ -1,0 +1,1610 @@
+#!/usr/bin/env python3
+"""hub：给本机和远程机器上的 agent（codex、agy）派活、多轮对话、读回复。
+
+    hub start <agent> --name N (--text T | --file F) [--group G] [--repo R --worktree [--base B]] [--cwd D]
+              [--rules F] [--schema F] [--no-env] [--no-schema] [--sandbox S] [--mode M]
+              [--model M] [--effort E] [--codex-config K=V]... [--agy-settings S] [--no-wait] [--stall-min 20]
+              [--no-fallback]
+    hub send  <session> (--text T | --file F) [--no-wait] [--stall-min 20] [--no-fallback]
+    hub wait  <session> [--stall-min 20]
+    hub read  <session> [--turn N] [--raw]
+    hub status [--all]
+    hub stop  <session>
+
+设计（详见 README.md）：
+  * 每个任务在执行机器上后台运行（nohup，Linux 上加 setsid），ssh 断开不影响；输出逐轮落盘为文件。
+  * start/send 默认一直等到这一轮结束再退出，并打印回复摘要：把它放到后台运行，结束时就会通知调用方。
+  * 每台机器有并发上限；满了就在本机等空位（文件锁 + 每个会话一个状态文件，不需要数据库）。
+  * 结果不明（进程没了却没有退出码）标为 uncertain，从不自动重跑。
+  * 配置：有 config/ 目录时读 config/ + team.json + templates/（每一轮重新渲染角色规则、团队段、运行环境段）；
+    没有 config/ 时完全按旧的 hosts.json 运行。旧会话（状态文件里没有 group）续轮也按 hosts.json。
+  * 参数优先级：命令行 > group 里这个 agent 的配置 > 不传（group 里显式写了 null）。
+  * 备用（config/ 模式）：派活前查额度和可用性，额度不足或 agent 不可用（ssh 不通、地区限制、未登录、程序缺失、
+    连不上模型服务）就换备用（group 里的 fallback）；一轮因此中断时，备用接着做同一步（会话链：原会话 → 新会话）。
+    不可用的标记 10 分钟后过期，自动重新试原 agent。--no-fallback 关掉。
+  * 没人等的轮次（--no-wait、stalled? 返回之后）由后台的 `hub wait --watch` 等着，同一会话只有一个等待者（文件锁）。
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import contextlib
+import fcntl
+import json
+import os
+import re
+import shlex
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+STATE = ROOT / ".hub"
+SESSIONS = STATE / "sessions"
+LOCKS = STATE / "locks"
+LOCAL_TURNS = STATE / "turns"
+CFGDIR = ROOT / "config"
+HOSTS_FILE = ROOT / "hosts.json"
+POLL = 20
+DOWN_WAIT = 300  # 运行中断线这么久：只读任务换备用，执行任务提示一次、继续等
+q = shlex.quote
+sys.path.insert(0, str(ROOT))
+import quota  # noqa: E402
+import teamcfg  # noqa: E402
+
+
+# ---------------------------------------------------------------- config
+_hosts = None
+_configs = {}
+
+
+def config_mode():
+    """有 config/ 目录就按新配置运行；没有就完全按旧的 hosts.json。"""
+    return CFGDIR.is_dir()
+
+
+def legacy_hosts(required=True):
+    global _hosts
+    if _hosts is None:
+        if not HOSTS_FILE.exists():
+            if not required:
+                return {}
+            sys.exit(f"[hub] 找不到 {HOSTS_FILE}（旧配置）。没有 config/ 时需要它；先运行 install.py 生成 config/")
+        _hosts = json.loads(HOSTS_FILE.read_text(encoding="utf-8"))
+    return _hosts
+
+
+def get_config(group=None):
+    """读 config/。出错就报错退出，不回退到 hosts.json，以免新旧两套配置混用。"""
+    key = group or ""
+    if key not in _configs:
+        try:
+            c = teamcfg.Config(ROOT, group=group, cfgdir=CFGDIR)
+        except teamcfg.ConfigError as e:
+            sys.exit(f"[hub] 配置有问题：{e}")
+        if c.group_name in _configs:  # 同一套 group 已经读过（不写 --group 时按 active_group 解析出来的）
+            _configs[key] = _configs[c.group_name]
+        else:
+            for w in c.warnings:
+                print(f"[hub] 警告：{w}", file=sys.stderr, flush=True)
+            _configs[key] = _configs[c.group_name] = c
+    return _configs[key]
+
+
+def agents(group=None):
+    """所有 agent 名字：遍历 agent 的统一入口。"""
+    return list(get_config(group).agents()) if config_mode() else list(legacy_hosts())
+
+
+def agent_cfg(agent, group):
+    """group 为 None 表示旧方式（没有 config/，或旧会话）：按 hosts.json。"""
+    if group is None:
+        cfg = legacy_hosts().get(agent)
+        if cfg is None:
+            sys.exit(f"未知 agent：{agent}，可选：{', '.join(legacy_hosts())}")
+        return cfg
+    c = get_config(group)
+    if agent not in c.agents():
+        sys.exit(f"group {c.group_name} 里没有 agent {agent}，可选：{', '.join(c.agents())}")
+    return c.host_cfg(agent)
+
+
+def cfg_of(s):
+    """会话的执行机器配置。新会话用 start 时记下的快照（group 文件改了也能找到它跑在哪），旧会话查 hosts.json。"""
+    return s["host"] if s.get("host") else agent_cfg(s["agent"], None)
+
+
+_machines = None
+
+
+def machines_info(s=None):
+    """机器文件。新会话用它所在 group 的配置；旧会话直接读 config/machines/（不依赖 active_group）。"""
+    global _machines
+    if s is not None and s.get("group"):
+        return get_config(s["group"]).machines
+    if _machines is None:
+        try:
+            _machines = teamcfg.load_machines(CFGDIR)
+        except teamcfg.ConfigError as e:
+            sys.exit(f"[hub] 配置有问题：{e}")
+    return _machines
+
+
+def machine_of(s):
+    """会话占的是哪台机器。旧会话没有记录：按 hosts.json 里的 ssh 别名反查机器文件。"""
+    if s.get("machine"):
+        return s["machine"]
+    if not config_mode():
+        return None
+    h = legacy_hosts(required=False).get(s["agent"])
+    if h is None:
+        return None
+    for name, m in machines_info().items():
+        if (h.get("ssh") and m.get("ssh") == h["ssh"]) or (not h.get("ssh") and m.get("connection") == "local"):
+            return name
+    return None
+
+
+# ---------------------------------------------------------------- state files
+def write_json(path: Path, value):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix="." + path.name, dir=path.parent)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(value, f, ensure_ascii=False, indent=1)
+    os.replace(tmp, path)
+
+
+def load(sid) -> dict:
+    path = SESSIONS / f"{sid}.json"
+    if not path.exists():
+        sys.exit(f"没有这个会话：{sid}")
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def save(s):
+    s["updated_at"] = time.time()
+    write_json(SESSIONS / f"{s['id']}.json", s)
+
+
+def all_sessions():
+    return [json.loads(p.read_text(encoding="utf-8")) for p in sorted(SESSIONS.glob("*.json"))]
+
+
+def pid_alive(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except (ProcessLookupError, TypeError):
+        return False
+    except PermissionError:
+        return True
+
+
+# ---------------------------------------------------------------- where things run
+class Unreachable(RuntimeError):
+    """连不上执行机器，而且确定这一轮没有启动。"""
+
+
+class LaunchUnknown(RuntimeError):
+    """启动命令发出去以后连接断了：远程有没有启动不知道。"""
+
+
+# ssh 在建立连接阶段就失败的报错：远程命令一定没有执行
+SSH_NEVER = re.compile(r"connect to host|could not resolve hostname|banner exchange|kex_exchange_identification|"
+                       r"host key verification failed|permission denied \(", re.I)
+
+
+class Local:
+    def __init__(self, cfg):
+        self.cfg, self.dir, self.shell = cfg, str(LOCAL_TURNS), "sh"
+        LOCAL_TURNS.mkdir(parents=True, exist_ok=True)
+
+    def sh(self, script):
+        r = subprocess.run(["sh", "-c", script], capture_output=True, text=True)
+        return r.returncode, r.stdout, r.stderr
+
+    def put(self, path, data: str):
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        Path(path).write_text(data, encoding="utf-8")
+
+    def run_bg(self, script_path):
+        p = subprocess.Popen(local_argv(self.cfg, script_path), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, start_new_session=True, close_fds=True)
+        return p.pid
+
+    def probe(self, turn):
+        x = Path(turn["x"])
+        out = Path(turn["out"])
+        return {"exit": x.read_text().strip() if x.exists() else None,
+                "size": out.stat().st_size if out.exists() else 0,
+                "alive": pid_alive(turn.get("pid"))}
+
+    def read(self, path):
+        p = Path(path)
+        return p.read_text(encoding="utf-8", errors="replace") if p.exists() else None
+
+    def kill(self, pid):
+        try:
+            os.killpg(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+
+
+def local_argv(cfg, script_path):
+    """本机 agent：group 里写了 login_shell 就用登录 shell 运行，否则和以前一样用 sh。"""
+    return [cfg["shell"], "-l", script_path] if cfg.get("login_shell") else ["sh", script_path]
+
+
+class Remote:
+    def __init__(self, cfg):
+        self.cfg, self.dir, self.shell = cfg, cfg["hub_dir"] + "/turns", cfg["shell"]
+        self.ssh = ["ssh", "-o", "BatchMode=no", "-o", "ConnectTimeout=20", "-o", "LogLevel=error", cfg["ssh"]]
+
+    def sh(self, script, timeout=120):
+        # 脚本从 stdin 交给远程的登录 shell，避免多层引号转义
+        r = subprocess.run(self.ssh + [f"{self.shell} -l -s"], input=script, capture_output=True, text=True,
+                           timeout=timeout)
+        return r.returncode, r.stdout, r.stderr
+
+    def put(self, path, data: str):
+        b64 = base64.b64encode(data.encode()).decode()
+        try:
+            rc, _, err = self.sh(f"mkdir -p {q(os.path.dirname(path))} && printf %s {q(b64)} | base64 -d > {q(path)}")
+        except subprocess.TimeoutExpired as e:
+            raise Unreachable(f"写入 {self.cfg['ssh']}:{path} 超时（{e.timeout:g} 秒）")
+        if rc == 255:
+            raise Unreachable(f"ssh 连不上 {self.cfg['ssh']}：{err.strip()}")
+        if rc:
+            raise RuntimeError(f"写入 {self.cfg['ssh']}:{path} 失败：{err.strip()}")
+
+    def run_bg(self, script_path):
+        prefix = "setsid " if self.cfg.get("setsid") else ""
+        rc, out, err = self.sh(f"{prefix}nohup {self.shell} -l {q(script_path)} >/dev/null 2>&1 < /dev/null &\necho $!")
+        if out.strip().isdigit():
+            return int(out.strip())  # 拿到进程号就是启动了，哪怕连接随后断开
+        if rc == 255:
+            if SSH_NEVER.search(err):
+                raise Unreachable(f"ssh 连不上 {self.cfg['ssh']}：{err.strip()}")
+            raise LaunchUnknown(f"启动命令执行时 ssh 断开（{err.strip() or '没有报错文字'}），远程是否已启动未知：先 hub read / 上机查看")
+        raise RuntimeError(f"在 {self.cfg['ssh']} 上启动失败：{err.strip() or out.strip()}")
+
+    def probe(self, turn):
+        script = (f"if [ -f {q(turn['x'])} ]; then printf 'X=%s\\n' \"$(cat {q(turn['x'])})\"; fi\n"
+                  f"printf 'S=%s\\n' \"$(wc -c < {q(turn['out'])} 2>/dev/null || echo 0)\"\n"
+                  f"kill -0 {int(turn.get('pid') or 0)} 2>/dev/null && echo A=1 || echo A=0\n")
+        try:
+            rc, out, _ = self.sh(script, timeout=60)
+        except subprocess.TimeoutExpired:
+            return None  # 机器太忙、登录 shell 启动慢：状态未知，下次再看（远程机器负载高时 waiter 曾因此崩溃）
+        if rc and not out:
+            return None  # 连不上：这一轮的状态未知，下次再看
+        kv = dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
+        return {"exit": kv.get("X"), "size": int((kv.get("S") or "0").strip() or 0), "alive": kv.get("A") == "1"}
+
+    def read(self, path):
+        rc, out, _ = self.sh(f"[ -f {q(path)} ] && cat {q(path)}", timeout=120)
+        return out if rc == 0 else None
+
+    def kill(self, pid):
+        group = f"kill -TERM -- -{int(pid)} 2>/dev/null; " if self.cfg.get("setsid") else ""
+        self.sh(f"{group}pkill -TERM -P {int(pid)} 2>/dev/null; kill -TERM {int(pid)} 2>/dev/null; true")
+
+
+def host_for(cfg):
+    return Local(cfg) if "ssh" not in cfg else Remote(cfg)
+
+
+def host_of(s):
+    return host_for(cfg_of(s))
+
+
+# ---------------------------------------------------------------- agent commands
+def build_command(s, cfg, turn):
+    """返回在执行机器上运行这一轮的 shell 命令（提示词从文件读）。"""
+    if cfg["type"] == "codex":
+        argv = [cfg["bin"], "exec", "--json", "--skip-git-repo-check", "--sandbox", s["sandbox"],
+                "-c", f'approval_policy="{s.get("approval") or "never"}"']
+        if s.get("model"):
+            argv += ["--model", s["model"]]
+        if s.get("effort"):
+            argv += ["-c", f'model_reasoning_effort="{s["effort"]}"']
+        for kv in s.get("codex_config") or []:
+            argv += ["-c", kv]
+        if s.get("schema_remote"):
+            argv += ["--output-schema", s["schema_remote"]]
+        if turn["n"] > 1:
+            argv += ["resume", s["native_id"]]
+        argv.append("-")
+        return " ".join(q(a) for a in argv) + f" < {q(turn['prompt'])}"
+    # agy
+    argv = [cfg["bin"], "--output-format", "json", "--mode", s["mode"]]
+    if s.get("model"):
+        argv += ["--model", s["model"]]
+    if s.get("effort"):
+        argv += ["--effort", s["effort"]]
+    if s.get("agy_settings"):
+        argv += ["--settings", s["agy_settings"]]
+    if s.get("schema_remote"):
+        argv += ["--json-schema", s["schema_remote"]]
+    if turn["n"] > 1:
+        argv += ["--conversation", s["native_id"]]
+    return " ".join(q(a) for a in argv) + f" -p \"$(cat {q(turn['prompt'])})\""
+
+
+def runner_script(s, cfg, turn):
+    lines = ["#!/bin/sh"] + list(cfg.get("init", []))
+    lines += [f"cd {q(s['cwd'])} || {{ echo 127 > {q(turn['x'])}; exit 0; }}",
+              f"{build_command(s, cfg, turn)} > {q(turn['out'])} 2> {q(turn['err'])}",
+              f"echo $? > {q(turn['x'])}"]
+    return "\n".join(lines) + "\n"
+
+
+# ---------------------------------------------------------------- parsing replies
+def parse(agent_type, text):
+    if text is None:
+        return {"note": "还没有输出"}
+    if agent_type == "agy":
+        try:
+            d = json.loads(text)
+        except ValueError:
+            return {"reply": text.strip()[-4000:], "note": "输出不是完整 JSON（可能还在运行）"}
+        return {"native_id": d.get("conversation_id"), "agent_status": d.get("status"),
+                "reply": d.get("response"), "structured": d.get("structured_output"),
+                "denied_actions": d.get("denied_actions"), "usage": d.get("usage")}
+    native, replies, commands, files, errors, usage, done = None, [], [], [], [], None, None
+    for line in text.splitlines():
+        try:
+            ev = json.loads(line)
+        except ValueError:
+            continue
+        kind, item = ev.get("type"), ev.get("item") or {}
+        if kind == "thread.started":
+            native = ev.get("thread_id")
+        elif kind == "item.completed":
+            it = item.get("type")
+            if it == "agent_message":
+                replies.append(item.get("text", ""))
+            elif it == "command_execution":
+                commands.append({"cmd": str(item.get("command", ""))[:200], "exit": item.get("exit_code")})
+            elif it == "file_change":
+                files += [c.get("path") for c in item.get("changes", []) if isinstance(c, dict)]
+            elif it == "error" and "deprecated" not in str(item.get("message", "")):
+                errors.append(item.get("message"))
+        elif kind == "turn.completed":
+            usage, done = ev.get("usage"), "completed"
+        elif kind in ("turn.failed", "error"):
+            msg = (ev.get("error") or {}).get("message") if isinstance(ev.get("error"), dict) else ev.get("message")
+            errors.append(msg)
+            if kind == "turn.failed":
+                done = "failed"
+    reply = replies[-1] if replies else None
+    structured = None
+    if reply:
+        try:
+            structured = json.loads(reply)
+        except ValueError:
+            pass
+    return {"native_id": native, "turn_end": done, "reply": reply, "structured": structured,
+            "earlier_messages": replies[:-1][-3:], "commands": commands[-15:], "n_commands": len(commands),
+            "files_changed": sorted(set(f for f in files if f)), "errors": errors[-5:], "usage": usage}
+
+
+# ---------------------------------------------------------------- turns
+def probe_turn(host, turn):
+    """探测一轮的状态。probe 先看退出码文件、再看进程：任务恰好在两步之间结束时，会看成"进程没了又没有退出码"。
+    退出码总是在进程结束前写好，所以这时再看一次就是准的。"""
+    for _ in range(2):
+        p = host.probe(turn)
+        if p is None or p["alive"] or (p["exit"] or "").strip():
+            break
+    if p is not None and p["exit"] is not None and not p["exit"].strip():
+        p["exit"] = None  # 文件刚建好、内容还没写进去
+    return p
+
+
+def stop_mark(s, n):
+    """hub stop 留下的标记。等待进程手里的会话状态是旧的，靠它确认用户已经叫停，绝不再接手。"""
+    return STATE / "stops" / f"{s['id']}.{n}"
+
+
+@contextlib.contextmanager
+def wait_lock(sid, block=False):
+    """同一会话只允许一个等待者。拿到返回 True；block=False 时拿不到返回 False。进程退出自动释放。"""
+    LOCKS.mkdir(parents=True, exist_ok=True)
+    with open(LOCKS / f"wait-{sid}.lock", "w") as f:
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | (0 if block else fcntl.LOCK_NB))
+        except BlockingIOError:
+            yield False
+            return
+        yield True
+
+
+@contextlib.contextmanager
+def state_lock(sid):
+    """很短的锁：只包住"读状态文件、改、写回"，让 hub stop 和接手互不覆盖。"""
+    LOCKS.mkdir(parents=True, exist_ok=True)
+    with open(LOCKS / f"state-{sid}.lock", "w") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        yield
+
+
+def auto_fallback(s, turn):
+    """这一轮出问题时要不要自动换备用。"""
+    return bool(s.get("group")) and not turn.get("no_fallback")
+
+
+def spawn_watcher(s):
+    """留一个后台进程等这一轮结束（该接手就接手）。调用前要拿着 wait_lock：新进程等锁释放后才读会话状态。"""
+    log = STATE / "watch" / f"{s['id']}.log"
+    log.parent.mkdir(parents=True, exist_ok=True)
+    with open(log, "a") as f:
+        p = subprocess.Popen([sys.executable, str(ROOT / "hub"), "wait", s["id"], "--stall-min", "0", "--watch"],
+                             stdin=subprocess.DEVNULL, stdout=f, stderr=f, start_new_session=True)
+    s["waiter_pid"] = p.pid
+    save(s)
+
+
+def turn_failed(code, result):
+    return bool(code != 0 or result.get("turn_end") == "failed"
+                or result.get("agent_status") not in (None, "SUCCESS")
+                or not (result.get("reply") or "").strip() and not result.get("structured"))  # 空回复也算失败
+
+
+def finalize(s, host, turn, probe, text=None):
+    cfg = cfg_of(s)
+    result = parse(cfg["type"], text if text is not None else host.read(turn["out"]))
+    code = int(probe["exit"]) if probe["exit"] and probe["exit"].strip().lstrip("-").isdigit() else None
+    turn.update(exit=code, finished_at=time.time())
+    failed = turn_failed(code, result)
+    if failed and not result.get("reply"):
+        err = read_quiet(host, turn["err"]) or ""
+        result["stderr_tail"] = err[-1500:]
+    turn["status"] = "failed" if failed else "done"
+    if turn["n"] == 1 and not s.get("native_id"):
+        s["native_id"] = result.get("native_id")
+    s["status"] = "failed" if failed else "idle"
+    s["waiter_pid"] = None
+    save(s)
+    return result
+
+
+def refresh(s):
+    """会话标着 running 但等待它的进程已不在：去执行机器上看一眼，补记结果；
+    还没跑完、或者失败了可能要接手的，补一个后台等待进程。"""
+    if s["status"] != "running" or pid_alive(s.get("waiter_pid")):
+        return s
+    if not s.get("host") and s["agent"] not in legacy_hosts(required=False):
+        return s  # 旧会话，但 hosts.json 已删或没有这个 agent：没法上机查看，保持原状，不影响其他会话
+    with wait_lock(s["id"]) as got:
+        s = load(s["id"])  # 拿到锁以后重读：别的进程可能刚处理完
+        if not got or s["status"] != "running" or pid_alive(s.get("waiter_pid")):
+            return s
+        turn = s["turns"][-1]
+        if stop_mark(s, turn["n"]).exists():
+            settle_stopped(s, turn)
+            return s
+        host = host_of(s)
+        probe = probe_turn(host, turn) if turn.get("pid") else {"exit": None, "alive": False, "size": 0}
+        if probe is None or probe["alive"] and probe["exit"] is None:
+            if auto_fallback(s, turn):
+                spawn_watcher(s)
+        elif probe["exit"] is not None:
+            text = read_quiet(host, turn["out"])
+            atype = cfg_of(s)["type"]
+            clean = text and probe["exit"].strip() == "0" and not turn_failed(0, parse(atype, text)) \
+                and not quota.limit_event(atype, text)
+            if auto_fallback(s, turn) and not clean:
+                spawn_watcher(s)  # 可能要接手：统一由等待进程收尾
+            else:
+                finalize(s, host, turn, probe, text)
+        else:
+            turn["status"] = s["status"] = "uncertain"
+            save(s)
+    return s
+
+
+def slot_check(s, running):
+    """running：其他正在跑的会话。返回 None 表示有空位，否则返回排队原因。
+    上限两层：(group, agent) 的 max_running；机器跨所有 group 的 max_running_total。"""
+    cfg = cfg_of(s)
+    limit = cfg.get("max_running", 2)
+    same = [o for o in running if o["agent"] == s["agent"] and o.get("group") == s.get("group")]
+    if len(same) >= limit:
+        return f"{s['agent']} 已有 {len(same)} 个在跑（上限 {limit}）"
+    mach = machine_of(s)
+    if mach and config_mode():
+        m = machines_info(s).get(mach) or {}
+        total = m.get("max_running_total")
+        if total:
+            on = [o for o in running if machine_of(o) == mach]
+            if len(on) >= total:
+                return f"机器 {mach} 已有 {len(on)} 个在跑（所有 group 合计上限 {total}）"
+    return None
+
+
+def acquire_slot(s):
+    """在本机文件锁下数一数正在跑的会话；满了就等。"""
+    LOCKS.mkdir(parents=True, exist_ok=True)
+    announced = False
+    while True:
+        if stop_mark(s, len(s["turns"]) + 1).exists():
+            s["status"], s["waiter_pid"] = "stopped", None
+            save(s)
+            sys.exit(f"[hub] {s['id']} 排队时被 hub stop 停止，没有启动")
+        with open(LOCKS / "slots.lock", "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            running = [o for o in map(refresh, all_sessions()) if o["status"] == "running" and o["id"] != s["id"]]
+            why = slot_check(s, running)
+            if why is None:
+                s["status"], s["waiter_pid"] = "running", os.getpid()
+                save(s)
+                return
+            if not announced:
+                s["status"], s["waiter_pid"] = "queued", os.getpid()
+                save(s)
+                print(f"[hub] {why}，{s['id']} 排队等空位", file=sys.stderr, flush=True)
+                announced = True
+        time.sleep(15)
+
+
+def compose(s, text):
+    """旧会话：和以前逐字一致。新会话：每一轮按当前 config 重新渲染规则、团队段、运行环境段。"""
+    if not s.get("group"):
+        return teamcfg.compose_prompt(None, s.get("rules"), text)
+    c = get_config(s["group"])
+    warnings = []
+    blocks = c.compose_blocks(s["agent"], cwd=s["cwd"], strict=False, warnings=warnings, role=s.get("role"))
+    for w in warnings:
+        print(f"[hub] 警告：{w}", file=sys.stderr, flush=True)
+    return teamcfg.compose_prompt(blocks, s.get("rules"), text, no_env=bool(s.get("no_env")))
+
+
+def run_turn(s, text, wait=True, stall_min=20, no_fallback=False):
+    cfg = cfg_of(s)
+    host = host_for(cfg)
+    acquire_slot(s)
+    n = len(s["turns"]) + 1
+    base = f"{host.dir}/{s['id']}.{n}"
+    turn = {"n": n, "status": "launching", "started_at": time.time(), "prompt": base + ".prompt",
+            "out": base + (".json" if cfg["type"] == "agy" else ".jsonl"), "err": base + ".err",
+            "x": base + ".exit", "script": base + ".sh"}
+    if no_fallback:
+        turn["no_fallback"] = True
+    s["turns"].append(turn)
+    save(s)  # 先记账再启动：中途崩溃只会留下"不确定"，不会重复执行
+    local_copy = STATE / "prompts" / f"{s['id']}.{n}.txt"
+    local_copy.parent.mkdir(parents=True, exist_ok=True)
+    local_copy.write_text(text, encoding="utf-8")  # 本机留一份提问原文：方便回看，也给接手的备用用
+    down = None  # 要换备用的原因：记下来，离开 try 以后再接手，免得接手过程里的异常被当成这一轮的
+    try:
+        if n == 1 and s.get("worktree"):
+            wt = f"{cfg.get('hub_dir', str(STATE))}/wt/{s['id']}"
+            base = s.get("base") or "HEAD"
+            rc, out, err = host.sh(f"git -C {q(s['repo'])} worktree add -b hub/{s['id']} {q(wt)} {q(base)}")
+            if rc == 255 and isinstance(host, Remote):
+                raise Unreachable(f"ssh 连不上 {cfg['ssh']}：{err.strip()}")
+            if rc:
+                raise RuntimeError(f"创建 worktree 失败：{err.strip() or out.strip()}")
+            s["cwd"] = wt
+        if n == 1 and s.get("schema_text"):
+            s["schema_remote"] = f"{host.dir}/{s['id']}.schema.json"
+            host.put(s["schema_remote"], s["schema_text"])
+        host.put(turn["prompt"], compose(s, text))
+        host.put(turn["script"], runner_script(s, cfg, turn))
+        if stop_mark(s, n).exists():
+            return settle_stopped(s, turn)
+        try:
+            turn["pid"] = host.run_bg(turn["script"])
+        except (subprocess.TimeoutExpired, LaunchUnknown) as e:
+            # 启动命令可能已经在远程执行了：记成"不确定"，绝不当作没启动（否则重发会重复执行）
+            turn["status"] = s["status"] = "uncertain"
+            s["waiter_pid"] = None
+            turn["error"] = str(e) if isinstance(e, LaunchUnknown) else "启动命令 ssh 超时，远程是否已启动未知：先 hub read / 上机查看"
+            save(s)
+            if auto_fallback(s, turn) and replayable(s):  # 只读任务重复一次没有害处
+                down = turn["error"]
+            else:
+                sys.exit(f"[hub] {s['id']} 第 {n} 轮启动结果不确定：{turn['error']}")
+        else:
+            turn["status"] = "running"
+            save(s)
+    except Exception as e:  # 没启动成功：记下原因，释放名额
+        turn.update(status="not_started", error=str(e))
+        s["status"], s["waiter_pid"] = ("idle" if n > 1 else "failed"), None
+        save(s)
+        if isinstance(e, Unreachable) and auto_fallback(s, turn):
+            hub_note(f"{s['id']} 第 {n} 轮没有启动：{e}")
+            down = str(e)
+        else:
+            sys.exit(f"[hub] {s['id']} 第 {n} 轮没有启动：{e}")
+    if down:
+        mark_down(cfg, "ssh", down)
+        return takeover(s, turn, "down", down, stall_min, wait=wait)
+    if stop_mark(s, n).exists():  # 启动期间被叫停：hub stop 那时还不知道进程号，这里补杀
+        host.kill(turn["pid"])
+        return settle_stopped(s, turn)
+    print(f"[hub] {s['id']} 第 {n} 轮已在 {s['agent']} 上启动（pid {turn['pid']}）", file=sys.stderr, flush=True)
+    if wait:
+        return wait_turn(s, stall_min)
+    if auto_fallback(s, turn):
+        with wait_lock(s["id"], block=True):
+            spawn_watcher(s)
+    else:
+        s["waiter_pid"] = None
+        save(s)
+    return 0
+
+
+def wait_turn(s, stall_min=20, watch=False):
+    """等这一轮结束。已经有别的进程在等（后台等待进程）就跟着看，直到整条会话链结束。"""
+    sid = s["id"]
+    tail, last_size, last_change = s, -1, time.time()
+    while True:
+        with wait_lock(sid, block=watch) as got:
+            if got:
+                s = load(sid)
+                other = s.get("waiter_pid") != os.getpid() and pid_alive(s.get("waiter_pid"))
+                if s["status"] == "running" and not other and s["turns"] and not pending_turn(s):
+                    if s["turns"][-1].get("pid"):
+                        return _wait_turn(s, stall_min)
+                    s["turns"][-1]["status"] = s["status"] = "uncertain"  # 启动它的进程中途没了，不知道启动没有
+                    s["waiter_pid"] = None
+                    save(s)
+                if not (s["status"] == "running" and other or waiting_to_start(s)):
+                    break
+                # 别的进程正在排队、启动，或者马上要开始等：它还没拿锁，不能抢着当等待者，过会儿再看
+        tail = chain_tail(load(sid))
+        if stall_min and tail["status"] == "running" and tail["turns"]:
+            probe = host_of(tail).probe(tail["turns"][-1])
+            size = (tail["id"], probe["size"]) if probe else last_size
+            if size != last_size:
+                last_size, last_change = size, time.time()
+            elif time.time() - last_change > stall_min * 60:
+                return report_stalled(tail, stall_min)
+        time.sleep(POLL)
+    if watch:
+        return 0
+    tail = chain_tail(s)
+    if tail["id"] != sid and (tail["status"] == "running" or waiting_to_start(tail)):
+        return wait_turn(tail, stall_min)
+    return report_finished(tail)
+
+
+def waiting_to_start(s):
+    """在排队或正要启动，而且负责启动它的进程还在。"""
+    return s["status"] in ("queued", "new") and pid_alive(s.get("waiter_pid"))
+
+
+def report_stalled(s, stall_min, why=None):
+    print(json.dumps({"session": s["id"], "turn": s["turns"][-1]["n"], "status": "stalled?",
+                      "note": f"{why or f'{stall_min} 分钟没有新输出，任务仍在运行'}。hub read 看进度，hub wait 继续等，hub stop 停止"},
+                     ensure_ascii=False, indent=1))
+    return 3
+
+
+def report_finished(s):
+    """这一轮是别的进程收尾的：按状态文件和日志补打一份报告。"""
+    if not s["turns"]:
+        print(json.dumps({"session": s["id"], "status": s["status"], "note": "还没有启动"}, ensure_ascii=False))
+        return 1
+    turn = s["turns"][-1]
+    if turn.get("finished_at"):
+        report(s, turn, parse(cfg_of(s)["type"], read_quiet(host_of(s), turn["out"])))
+    else:
+        print(json.dumps({"session": s["id"], "turn": turn["n"], "status": turn["status"],
+                          "note": turn.get("error") or "没有正常结束：先 hub read 看日志"}, ensure_ascii=False, indent=1))
+    if turn["status"] == "done":
+        return 0
+    return 4 if s.get("quota_stop") else 2 if turn["status"] == "uncertain" else 1
+
+
+def _wait_turn(s, stall_min):
+    host = host_of(s)
+    turn = s["turns"][-1]
+    auto = auto_fallback(s, turn)
+    s["waiter_pid"] = os.getpid()
+    save(s)
+    last_size, last_change = -1, time.time()
+    lost_since, warned = None, False  # 连续多久连不上；连上一次就清零
+    while True:
+        probe = probe_turn(host, turn)
+        text = None
+        if probe is not None and probe["exit"] is not None and probe["size"]:
+            text = read_quiet(host, turn["out"])
+            if not text:
+                probe = None  # 已经结束，但读结果时断线：当作连不上，重连后再收尾，不误判成失败
+        if stop_mark(s, turn["n"]).exists():
+            return settle_stopped(s, turn)
+        if probe is None:
+            lost_since = lost_since or time.time()
+            if auto and not warned and time.time() - lost_since >= DOWN_WAIT:
+                warned = True
+                why = f"运行中连不上 {s.get('machine')} 已经 {int(time.time() - lost_since)} 秒"
+                mark_down(cfg_of(s), "ssh", why)
+                if replayable(s):
+                    x, r = takeover_pick(get_config(s["group"]), s, tried_keys(s), "down", why)
+                    if x:
+                        return takeover(s, turn, "down", why, stall_min, pick=x)
+                    hub_note(f"{s['id']} {why}，没有能接手的备用（{r['error']}），继续等它重新连上")
+                else:
+                    hub_note(f"{s['id']} {why}。任务可能还在那台机器上运行，所以不换备用，继续等它重新连上")
+            if stall_min and time.time() - lost_since >= max(stall_min * 60, DOWN_WAIT):
+                if auto:
+                    spawn_watcher(s)
+                else:
+                    s["waiter_pid"] = None
+                    save(s)
+                return report_stalled(s, stall_min, f"连不上执行机器已经 {int(time.time() - lost_since)} 秒，任务是否还在运行不知道")
+        else:
+            if lost_since and s.get("group"):
+                quota_cache().drop(quota.down_key(s["machine"], "", "ssh"))
+            lost_since, warned = None, False
+            if probe["exit"] is not None:
+                result = finalize(s, host, turn, probe, text)
+                verdict = turn_verdict(s, host, turn, result) if auto else None
+                if verdict and verdict[0] == "quota":  # 先记成 quota 再打印报告，报告里的状态和状态文件一致
+                    turn["status"] = s["status"] = "quota"
+                if verdict:
+                    turn["quota_reason" if verdict[0] == "quota" else "down_reason"] = verdict[1]
+                    save(s)
+                if turn["status"] == "done":
+                    s.pop("tried", None)  # "已经试过的 agent"只管同一步；这一步做完了，下一轮重新算
+                    s.pop("quota_stop", None)
+                    save(s)
+                    if s.get("group"):
+                        clear_down(s)
+                report(s, turn, result)
+                if verdict:
+                    return takeover(s, turn, verdict[0], verdict[1], stall_min, result=result)
+                return 0 if turn["status"] == "done" else 1
+            if not probe["alive"]:
+                turn["status"] = s["status"] = "uncertain"
+                s["waiter_pid"] = None
+                save(s)
+                print(json.dumps({"session": s["id"], "turn": turn["n"], "status": "uncertain",
+                                  "note": "进程已不在但没有退出码：先 hub read 看日志，确认做了什么，不要直接重跑"},
+                                 ensure_ascii=False, indent=1))
+                return 2
+            if probe["size"] != last_size:
+                last_size, last_change = probe["size"], time.time()
+            elif stall_min and time.time() - last_change > stall_min * 60:
+                if auto:
+                    spawn_watcher(s)  # 调用方不等了，留一个后台进程接着等
+                else:
+                    s["waiter_pid"] = None
+                    save(s)
+                return report_stalled(s, stall_min)
+        time.sleep(POLL)
+
+
+def settle_stopped(s, turn):
+    turn["status"] = s["status"] = "stopped"
+    s["waiter_pid"] = None
+    save(s)
+    hub_note(f"{s['id']} 已被 hub stop 停止，不再等待，也不换备用")
+    return 1
+
+
+def read_quiet(host, path):
+    try:
+        return host.read(path)
+    except subprocess.TimeoutExpired:
+        return None
+
+
+def report(s, turn, result):
+    if result.get("structured"):
+        result.pop("reply", None)  # 结构化结果已经包含回复内容，不重复打印
+    out = {"session": s["id"], "agent": s["agent"], "turn": turn["n"], "status": turn["status"],
+           "exit": turn.get("exit"), "seconds": round(turn["finished_at"] - turn["started_at"]),
+           "cwd": s["cwd"], **{k: v for k, v in result.items() if v not in (None, "", [], {}) and k != "native_id"}}
+    for k in ("quota_reason", "down_reason"):
+        if turn.get(k):
+            out[k] = turn[k]
+    print(json.dumps(out, ensure_ascii=False, indent=1))
+
+
+# ---------------------------------------------------------------- 额度不足或 agent 不可用时换备用
+SELF_REVIEW_WINDOW = 24 * 3600
+
+
+def quota_cache():
+    return quota.Cache(STATE / "quota")
+
+
+def quota_runner(cfg):
+    """在 agent 所在的机器上跑查询脚本：远程走 ssh 登录 shell；本机按 login_shell 设置。"""
+    if "ssh" in cfg:
+        host = Remote(cfg)
+        return lambda script, t: host.sh(script, timeout=t)
+
+    def run(script, t):
+        argv = [cfg["shell"], "-l", "-c", script] if cfg.get("login_shell") else ["sh", "-c", script]
+        r = subprocess.run(argv, capture_output=True, text=True, timeout=t)
+        return r.returncode, r.stdout, r.stderr
+    return run
+
+
+def cand_key(x):
+    return f"{x['agent']}|{x.get('model') or ''}"
+
+
+def cand_name(c, x):
+    """显示名：模型和这个 agent 配置的不同时，带上模型。"""
+    configured = (c.agents().get(x["agent"]) or {}).get("model")
+    return x["agent"] + (f"（{x['model']}）" if x.get("model") and x["model"] != configured else "")
+
+
+def mark_down(cfg, reason, detail):
+    if cfg.get("machine"):
+        quota_cache().mark_down(quota.down_key(cfg["machine"], cfg["type"], reason), reason, detail)
+
+
+def clear_down(s):
+    cfg = cfg_of(s)
+    for k in quota.down_keys(cfg["machine"], cfg["type"]):
+        quota_cache().drop(k)
+
+
+def replayable(s):
+    """重跑一次没有害处：审核任务，而且确实是只读权限。"""
+    readonly = s.get("sandbox") == "read-only" if cfg_of(s)["type"] == "codex" else s.get("mode") == "plan"
+    return s.get("role") == "reviewer" and readonly
+
+
+def tried_keys(s):
+    return list(dict.fromkeys(list(s.get("tried") or []) + [cand_key({"agent": s["agent"], "model": s.get("model")})]))
+
+
+CROSS_NOTE = ("[hub 说明] 这个审核任务原本要在另一台机器上做，那边的 agent 现在用不了，改由你来做。材料以下面的提示为准；"
+              "提示里如果有路径在你这台机器上读不到，就在结论里明确说明，不要猜内容。")
+
+
+def fallback_candidates(c, agent, portable=False):
+    """agent 的备用，按 fallback 顺序：[{"agent", "model"}]；没写 model 就用目标 agent 配置的。
+    portable：这个任务能不能换机器做（见 new_session）；不能就只留同一台机器上的。"""
+    out = []
+    for e in teamcfg.fallback_entries(c.agent(agent)):
+        if e["agent"] in c.agents() and (portable or c.agent(e["agent"])["machine"] == c.agent(agent)["machine"]):
+            out.append({"agent": e["agent"], "model": e["model"] if e["model"] is not None
+                        else c.agent(e["agent"])["model"]})
+    return out
+
+
+def query_cand(c, x, fresh=False):
+    cfg = c.host_cfg(x["agent"])
+    if not fresh:
+        mark = quota_cache().down(quota.down_keys(cfg["machine"], cfg["type"]))
+        if mark:
+            return mark
+    key = quota.cache_key(cfg["machine"], cfg["type"], x.get("model"))
+    run = quota_runner(cfg)
+    qt = quota.get_quota(quota_cache(), key,
+                         lambda: quota.run_query(cfg["type"], cfg["bin"], cfg["init"], x.get("model"), run,
+                                                 remote="ssh" in cfg), fresh)
+    if quota.status(qt, 0) == "down":
+        mark_down(cfg, qt["reason"], qt["detail"])
+    return qt
+
+
+def threshold_of(c, agent):
+    return teamcfg.quota_threshold(c.machines[c.agent(agent)["machine"]])
+
+
+def hub_note(msg):
+    print(f"[hub] {msg}", file=sys.stderr, flush=True)
+
+
+def pre_dispatch_pick(c, cur, portable=False):
+    """派活前查额度和可用性。返回 (选中的 {"agent","model"} 或 None, quota.choose 的结果)。
+    原 agent 够、或查不到额度：就是它，不查备用。不够或不可用：按 fallback 顺序查备用。"""
+    th = threshold_of(c, cur["agent"])
+    q0 = query_cand(c, cur)
+    pairs = [(cur, q0)]
+    if quota.status(q0, th) in ("low", "exhausted", "down"):
+        pairs += [(x, query_cand(c, x)) for x in fallback_candidates(c, cur["agent"], portable)
+                  if cand_key(x) != cand_key(cur)]
+    names = {cand_name(c, x): x for x, _ in pairs}
+    r = quota.choose([(cand_name(c, x), q) for x, q in pairs], th)
+    for w in r["warnings"]:
+        hub_note(f"派活检查：{w}")
+    if r["pick"] and r["pick"] != cand_name(c, cur):
+        hub_note(f"派活检查：{r['reason']}")
+    return (names[r["pick"]] if r["pick"] else None), r
+
+
+def takeover_pick(c, s, tried, kind, reason):
+    """接手：按这一步试过的 agent 的先后（最早的在前），依次看各自的 fallback，跳过已经试过的；
+    所以第一个备用也失败时，原 agent 排在后面的备用还有机会。不能换机器做的任务只看同一台机器。
+    原机器连不上时（kind=down 且机器有 ssh 标记），同机器的备用一样连不上，不去试。"""
+    cands = []
+    for a in dict.fromkeys([k.split("|", 1)[0] for k in tried] + [s["agent"]]):
+        if a in c.agents():
+            cands += [x for x in fallback_candidates(c, a, s.get("portable")) if cand_key(x) not in tried and x not in cands]
+    if kind == "down" and quota_cache().down([quota.down_key(s["machine"], "", "ssh")]):
+        cands = [x for x in cands if c.agent(x["agent"])["machine"] != s["machine"]]
+    cur = {"agent": s["agent"], "model": s.get("model")}
+    if not cands:
+        return None, {"warnings": [], "reason": None,
+                      "error": f"{cand_name(c, cur)} 没有还没试过、又能接这个任务的备用（这一步已经试过：{'、'.join(sorted(tried))}）"}
+    dead = {"ok": True, "allowed": None, "reached": reason, "windows": []}  # 原 agent：这一步不再选它
+    pairs = [(x, query_cand(c, x)) for x in cands]
+    names = {cand_name(c, x): x for x, _ in pairs}
+    r = quota.choose([(cand_name(c, cur), dead)] + [(cand_name(c, x), q) for x, q in pairs], threshold_of(c, s["agent"]))
+    for w in r["warnings"]:
+        hub_note(f"派活检查：{w}")
+    return (names.get(r["pick"]) if r["pick"] else None), r
+
+
+def predispatch_start(a, s, cfg):
+    """hub start：原 agent 额度不够或不可用就改派备用（角色跟着任务走）。"""
+    c = get_config(s["group"])
+    cur = {"agent": s["agent"], "model": s.get("model")}
+    x, r = pre_dispatch_pick(c, cur, s.get("portable"))
+    if x is None:
+        sys.exit(f"[hub] {r['error']}")
+    if cand_key(x) == cand_key(cur):
+        return s, cfg
+    cross = c.agent(x["agent"])["machine"] != s["machine"]
+    b = argparse.Namespace(**vars(a))
+    b.agent, b.model, b.effort = x["agent"], x["model"], None
+    if not a.cwd and not a.repo and not cross:
+        b.cwd = s["cwd"]  # 同一个工作目录：原 agent 的默认目录，不是备用自己的
+    new_type = c.agent(x["agent"])["type"]
+    readonly = a.sandbox == "read-only" or a.mode == "plan"  # 用户显式要求只读：换了类型也要保持
+    for k, only in TYPE_ONLY.items():
+        if getattr(b, k) not in (None, [], False) and new_type != only:
+            hub_note(f"备用 {x['agent']} 是 {new_type}，--{k.replace('_', '-')} 只对 {only} 有效，这次不用")
+            setattr(b, k, None)
+    if readonly:
+        if new_type == "codex":
+            b.sandbox = "read-only"
+        else:
+            b.mode = "plan"
+    s2, cfg2 = new_session(b, role=s["role"])
+    s2["tried"] = [cand_key(cur), cand_key(x)]
+    s2["portable"] = s.get("portable")
+    s2["fallback_from"] = {"agent": s["agent"], "reason": r["reason"], **({"cross": True} if cross else {})}
+    hub_note(f"改派给 {cand_name(c, x)}，按{ROLE_CN.get(s['role'], s['role'])}的角色运行")
+    return s2, cfg2
+
+
+ROLE_CN = {"executor": "执行者", "reviewer": "审核员"}
+
+
+def turn_verdict(s, host, turn, result):
+    """一轮结束后，是不是因为额度用完或 agent 不可用而中断。返回 ("quota"|"down", 说明)，都不是就返回 None。
+    - 输出里有明确的撞上限报错：额度中断（不论退出码）。
+    - 失败，而且错误字段说明 agent 不可用：不可用。
+    - 失败了但没有报错特征：绕过缓存实时复查，确认已经用尽 / 不可用才算；只是没查到额度就保持原状态。
+    - 正常结束且没有报错特征：不是（做完时刚好用光额度，不当成中断）。"""
+    cfg = cfg_of(s)
+    c = get_config(s["group"])
+    cur = {"agent": s["agent"], "model": s.get("model")}
+    key = quota.cache_key(cfg["machine"], cfg["type"], s.get("model"))
+    out, err = read_quiet(host, turn["out"]), read_quiet(host, turn["err"])
+    ev = quota.limit_event(cfg["type"], out, err)
+    if ev:
+        why = f"输出里有撞上限的报错：{ev}"
+        quota_cache().mark_exhausted(key, None, why)
+        return "quota", why
+    if turn["status"] != "failed":
+        return None
+    dv = quota.down_event(cfg["type"], out, err, turn.get("exit"))
+    if dv:
+        mark_down(cfg, *dv)
+        return "down", f"{quota.REASONS[dv[0]]}：{dv[1]}"
+    qt = query_cand(c, cur, fresh=True)
+    st = quota.status(qt, 0)
+    if st == "down":
+        return "down", f"这一轮失败，复查确认{quota.describe(qt)}"
+    if st == "unknown":
+        hub_note(f"警告：这一轮失败了，复查额度也失败（{quota.describe(qt)}），按普通失败处理，不自动接手")
+        return None
+    if st != "exhausted":
+        return None
+    low = quota.lowest(qt)
+    why = f"这一轮失败，复查额度确认已经用尽：{quota.describe(qt)}"
+    quota_cache().mark_exhausted(key, low["resets_at"] if low else None, why)
+    return "quota", why
+
+
+def turn_reply(s, host, turn, limit=4000):
+    out = read_quiet(host, turn["out"])
+    if out is None:
+        return "（读不到原会话的日志：文件不存在，或者连不上那台机器）"
+    r = parse(cfg_of(s)["type"], out)
+    text = json.dumps(r["structured"], ensure_ascii=False) if r.get("structured") else (r.get("reply") or "")
+    return clip(text, limit)
+
+
+def clip(text, limit):
+    text = text or ""
+    return text if len(text) <= limit else text[:limit] + f"\n……（截断：原文共 {len(text)} 字，只附前 {limit} 字）"
+
+
+def prompt_text(s, n):
+    p = STATE / "prompts" / f"{s['id']}.{n}.txt"
+    return p.read_text(encoding="utf-8") if p.exists() else None
+
+
+def handoff_text(s, turn, kind, reason, result, new_text, cross=False):
+    """交接说明：原文截取，不调用模型总结。
+    kind=quota/down：这一轮因额度用完 / agent 不可用而中断，new_text 是这一轮的原请求；
+    kind=replace：派活前换人，new_text 是新一轮的请求。"""
+    step = kind != "replace"
+    host = host_of(s)
+    role = s.get("role")
+    where = f"{s.get('machine') or '本机'}:{turn['out']}" if turn else "（无）"
+    L = ["[交接说明：hub 自动附加]"]
+    if step:
+        L.append(f"这一步原本由 {s['agent']} 在做（会话 {s['id']}，第 {turn['n']} 轮），"
+                 f"它{'中途额度用完' if kind == 'quota' else '不可用'}：{reason}。现在由你接着做这一步。")
+    else:
+        L.append(f"这个任务原本在 {s['agent']} 的会话 {s['id']} 里进行，它的额度不足或不可用（{reason}），"
+                 "从这一轮起改由你继续。")
+    if cross:
+        L.append(CROSS_NOTE)
+    L.append(f"本次任务的角色是{ROLE_CN.get(role, role)}，以前面的角色规则为准。原会话的日志：{where}")
+    if step and turn["status"] == "not_started":
+        L.append("这一步还没有开始执行，从头做即可。")
+    elif step:
+        if role == "executor":
+            cmds = ((result or {}).get("commands") or [])[-15:]
+            files = (result or {}).get("files_changed") or []
+            none = ("- （它的日志不记录这一项，不代表没有：请用 git status / git diff 确认）"
+                    if cfg_of(s)["type"] == "agy" else "- （日志里没有记录）")
+            L.append("上一个 agent 已经执行的命令（最近 15 条）：")
+            L += [f"- `{x.get('cmd')}`（退出码 {x.get('exit')}）" for x in cmds] or [none]
+            L.append("它改动过的文件：")
+            L += [f"- {f}" for f in files] or [none]
+            L.append("请先弄清现状再动手：如果工作目录在 git 仓库里，先看 `git status`、`git diff`、`git log -n 3`，"
+                     "再检查有没有没做完的 git 操作（rebase、merge、`.git/index.lock`）。"
+                     "在现有改动的基础上接着做，不要从头重做，也不要 reset、checkout 丢掉已有的改动。")
+        else:
+            L.append("上一个审核者没有完成。按下面的原请求重新审核即可，不需要它的中间结果。")
+    n_prev = turn["n"] - 1 if step else turn["n"]  # 这一步之前已经完成的轮数
+    prev = s["turns"][:n_prev]
+    if prev:
+        first = prompt_text(s, 1)
+        L.append("\n[原会话第 1 轮的请求（任务卡、验收标准、边界都以它为准）]")
+        L.append(clip(first, 20000) if first is not None else "（本机没有留存，看原会话的提问文件）")
+        recent = prev[-2:]
+        if recent[0]["n"] > 2:
+            L.append(f"\n（原会话第 2–{recent[0]['n'] - 1} 轮没有附上，需要时看原会话日志）")
+        for t in recent:
+            if t["n"] > 1:
+                L.append(f"\n[原会话第 {t['n']} 轮的请求]")
+                L.append(clip(prompt_text(s, t["n"]), 4000) or "（本机没有留存）")
+            L.append(f"\n[原会话第 {t['n']} 轮的回复]")
+            L.append(turn_reply(s, host, t) or "（没有回复）")
+    L.append("\n[这一步的原请求]" if step else "\n[这一轮的新请求]")
+    L.append(new_text or "")
+    return "\n".join(L)
+
+
+def backup_session(c, base, x):
+    """接手 / 换人用的新会话：同一个任务角色；agent、模型、权限换成备用的。
+    工作目录：同一台机器沿用原来的；换了机器用备用自己的默认目录。"""
+    ag = c.agent(x["agent"])
+    cfg = c.host_cfg(x["agent"])
+    d = c.role_defaults(x["agent"], base.get("role"))
+    s = json.loads(json.dumps(base))
+    old_type = (base.get("host") or {}).get("type")
+    s.update(id=f"{x['agent']}-{base['name']}-{uuid.uuid4().hex[:4]}", agent=x["agent"], status="new",
+             native_id=None, turns=[], created_at=time.time(), waiter_pid=None, model=x["model"],
+             effort=ag["effort"], host=cfg, machine=cfg["machine"], worktree=False, schema_remote=None)
+    if cfg["machine"] != base.get("machine"):
+        s["cwd"] = cfg["default_cwd"]
+    for k in ("quota_next", "replaced_by", "fallback_from", "takeover_of", "agent_role", "quota_stop", "tried"):
+        s.pop(k, None)
+    if ag["type"] != old_type:
+        # 换了类型：权限按任务角色的默认值；原会话是只读的（角色默认或用户显式指定），备用也只读
+        base_readonly = (base.get("sandbox") == "read-only") if old_type == "codex" else (base.get("mode") == "plan")
+        s["sandbox"] = "read-only" if base_readonly else (d.get("sandbox") or "workspace-write")
+        s["mode"] = "plan" if base_readonly else (d.get("mode") or "plan")
+        s.pop("approval", None)
+        if d.get("approval"):
+            s["approval"] = d["approval"]
+    # 同类型（比如同一个 agy 换模型）：沿用原会话的 sandbox/mode/approval
+    if ag["role"] != s.get("role"):
+        s["agent_role"] = ag["role"]
+    if ag["type"] != old_type:
+        for k in ("codex_config", "agy_settings"):
+            if s.get(k):
+                hub_note(f"{x['agent']} 是 {ag['type']}，原会话的 --{k.replace('_', '-')} 不适用，这次不用")
+                s[k] = None
+    return s
+
+
+def ensure_cwd(cfg, cwd):
+    """建好工作目录。连不上机器时不在这里报错，交给 run_turn 统一处理（会换备用）。"""
+    if "ssh" not in cfg:
+        Path(cwd).mkdir(parents=True, exist_ok=True)
+        return
+    try:
+        rc, _, err = Remote(cfg).sh(f"mkdir -p {q(cwd)}")
+    except subprocess.TimeoutExpired:
+        return
+    if rc not in (0, 255):
+        sys.exit(f"在 {cfg['ssh']} 上创建工作目录失败：{err.strip()}")
+
+
+def takeover(s, turn, kind, reason, stall_min, result=None, text=None, pick=None, wait=True):
+    """选备用、新开会话（同角色）、附交接说明、记会话链，然后运行。
+    kind=quota / down：这一轮因额度用完 / agent 不可用而中断，备用重跑同一步；kind=replace：hub send 派活前就换人。
+    没有备用能接：quota 标成 quota；down 保持原来的状态（agent 恢复后可以直接再 hub send）。返回 4。"""
+    c = get_config(s["group"])
+    cur = {"agent": s["agent"], "model": s.get("model")}
+    # 同一步连续接手才累加；send 前换人是新的一步，从头算
+    tried = tried_keys(s) if kind != "replace" else [cand_key(cur)]
+    if kind != "replace":
+        if kind == "quota":
+            turn["status"] = s["status"] = "quota"
+        turn[f"{kind}_reason"] = reason
+        save(s)
+        x, r = (pick, None) if pick else takeover_pick(c, s, tried, kind, reason)
+        if x is None:
+            note = r["error"]
+            s["quota_stop"] = note
+            save(s)
+            print(json.dumps({"session": s["id"], "turn": turn["n"], "status": turn["status"], "reason": reason,
+                              "note": f"没有备用能接手，停下：{note}"}, ensure_ascii=False, indent=1))
+            return 4
+        if stop_mark(s, turn["n"]).exists():
+            return settle_stopped(s, turn)
+        text = prompt_text(s, turn["n"]) or ""
+    else:
+        x = pick
+    new = backup_session(c, s, x)
+    new["tried"] = tried + [cand_key(x)]
+    new["takeover_of"] = {"session": s["id"], "kind": kind, "turn": turn["n"] if turn else None, "reason": reason}
+    cross = new["machine"] != s.get("machine")
+    prompt = handoff_text(s, turn, kind, reason, result, text, cross)
+    new["waiter_pid"] = os.getpid()
+    with state_lock(s["id"]):
+        if kind != "replace" and stop_mark(s, turn["n"]).exists():  # 挑备用期间被叫停
+            return settle_stopped(s, turn)
+        save(new)  # 先有新会话，再让原会话指向它
+        if kind == "down":
+            s["status"] = "down"
+            if turn["status"] != "not_started":
+                turn["status"] = "down"
+        s["waiter_pid"] = None
+        s["quota_next" if kind != "replace" else "replaced_by"] = new["id"]
+        save(s)
+    warn_self_review(new)
+    hub_note(f"{s['id']} { {'quota': '因额度中断', 'down': '不可用'}.get(kind, '额度不足或不可用') } → 由 {cand_name(c, x)} 接手，新会话 {new['id']}"
+             f"（{ROLE_CN.get(new.get('role'), new.get('role'))}）")
+    if new.get("agent_role"):
+        hub_note(f"注意：{x['agent']} 平时是{ROLE_CN.get(new['agent_role'], new['agent_role'])}，"
+                 f"这次按{ROLE_CN.get(new['role'], new['role'])}的规则和权限运行（只作用于这个会话）")
+    if cross or new["host"]["type"] == "agy":
+        ensure_cwd(new["host"], new["cwd"])
+    return run_turn(new, prompt, wait=wait, stall_min=stall_min)
+
+
+LEAD_QUOTA_KEY = "lead__claude-code"
+LEAD_QUOTA_TIMEOUT = 15     # 实测约 1.6 秒
+LEAD_QUOTA_COOLDOWN = 120   # 查询失败后这么久内不再查，避免出故障时每条命令都卡一下
+LEAD_QUOTA_COMMANDS = ("start", "send", "status")  # stop / read / wait 不查：紧急停止和读结果不该被拖慢
+
+
+def query_claude_usage():
+    """`claude -p "/usage"`：不调用模型、不耗额度（实测 num_turns=0、cost=0，约 1.6 秒）。
+    --no-session-persistence：不在会话历史里留记录；在临时目录里运行，不读任何项目的 CLAUDE.md。"""
+    env = {k: v for k, v in os.environ.items() if k != "CLAUDECODE"}  # 有的版本拒绝嵌套启动
+    env["HUB_NO_LEAD_QUOTA"] = "1"
+    try:
+        r = subprocess.run(["claude", "-p", "/usage", "--output-format", "json", "--no-session-persistence"],
+                           capture_output=True, text=True, timeout=LEAD_QUOTA_TIMEOUT, cwd=tempfile.gettempdir(),
+                           stdin=subprocess.DEVNULL, env=env)
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "reason": "timeout", "detail": f"claude -p /usage 超过 {LEAD_QUOTA_TIMEOUT} 秒"}
+    except OSError as e:
+        return {"ok": False, "reason": "other", "detail": str(e)}
+    d = quota._find_json(r.stdout, "result")
+    if d is None:
+        return {"ok": False, "reason": "parse", "detail": (r.stdout or r.stderr).strip()[:200]}
+    return quota.parse_claude_usage(str(d.get("result") or ""))
+
+
+def lead_quota_check(group=None):
+    """负责人是 Claude Code、而且 hub 正是从 Claude Code 里调用的（CLAUDECODE=1）时，
+    顺带看负责人的额度（缓存几分钟），不到阈值就醒目提示该交接了。
+    备用负责人（codex/agy）调用 hub 时没有 CLAUDECODE，不会被反复提示。HUB_NO_LEAD_QUOTA=1 关掉。
+    出任何问题都只警告，不影响 hub 本身的命令。"""
+    if os.environ.get("CLAUDECODE") != "1" or os.environ.get("HUB_NO_LEAD_QUOTA") == "1" or not config_mode():
+        return None
+    try:
+        c = get_config(group)
+    except SystemExit:
+        return None
+    if c.lead.get("type") != "claude-code":
+        return None
+    stamp = STATE / "quota" / "lead_failed_at"
+    try:
+        if quota_cache().get(LEAD_QUOTA_KEY) is None and stamp.exists() \
+                and time.time() - stamp.stat().st_mtime < LEAD_QUOTA_COOLDOWN:
+            return None  # 刚失败过：冷却期内不再查
+        qt = quota.get_quota(quota_cache(), LEAD_QUOTA_KEY, query_claude_usage)
+        if not qt.get("ok"):
+            stamp.parent.mkdir(parents=True, exist_ok=True)
+            stamp.write_text(str(time.time()))
+    except Exception as e:  # noqa: BLE001  缓存目录不可写之类：不影响派活
+        hub_note(f"警告：查负责人额度出错（{e}），跳过")
+        return None
+    if not qt.get("ok"):
+        hub_note(f"警告：负责人额度查询失败（{quota.describe(qt)}），{LEAD_QUOTA_COOLDOWN // 60} 分钟内不再查")
+        return qt
+    th = teamcfg.DEFAULT_QUOTA_THRESHOLD
+    if quota.status(qt, th) in ("low", "exhausted"):
+        bar = "=" * 60
+        print(f"{bar}\n[hub] 负责人额度不足：{c.lead['name']} {quota.describe(qt)}，低于 {th:g}%。该交接了：\n"
+              f"      写好 HANDOFF.md，通知用户启动备用负责人"
+              + (f"（{c.lead['fallback'].get('name') or c.lead['fallback']['type']}）" if c.lead.get("fallback") else "")
+              + f"\n{bar}", file=sys.stderr, flush=True)
+    return qt
+
+
+def chain_tail(s):
+    """会话链的末尾（只读状态文件，不打印、不上机）。"""
+    seen = {s["id"]}
+    while True:
+        nxt = s.get("quota_next") or s.get("replaced_by")
+        if not nxt or nxt in seen or not (SESSIONS / f"{nxt}.json").exists():
+            return s
+        seen.add(nxt)
+        s = load(nxt)
+
+
+def follow_chain(s):
+    """hub send 自动转到会话链的末尾。"""
+    seen = {s["id"]}
+    while True:
+        nxt = s.get("quota_next") or s.get("replaced_by")
+        if not nxt or nxt in seen or not (SESSIONS / f"{nxt}.json").exists():
+            return s
+        hub_note(f"{s['id']} 已由 {nxt} 接替，这一轮发给 {nxt}")
+        seen.add(nxt)
+        s = refresh(load(nxt))
+
+
+def chain_note(s, short=False):
+    parts = []
+    if s.get("takeover_of"):
+        t = s["takeover_of"]
+        parts.append(f"接替自 {t['session']}" if short else f"接替自 {t['session']}（{ {'quota': '额度中断', 'down': '原 agent 不可用'}.get(t['kind'], '派活前换人') }）")
+    elif s.get("fallback_from"):
+        parts.append(f"代替 {s['fallback_from']['agent']}")
+    if s.get("quota_next"):
+        parts.append(f"{'down' if s['status'] == 'down' else 'quota'} → {s['quota_next']}")
+    elif s.get("replaced_by"):
+        parts.append(f"已由 {s['replaced_by']} 接替")
+    elif s.get("quota_stop"):
+        parts.append("额度中断，没有备用" if s["status"] == "quota" else "agent 不可用，没有备用")
+    if s.get("agent_role") and s.get("role") != s.get("agent_role"):
+        parts.append(f"按{ROLE_CN.get(s['role'], s['role'])}运行")
+    if not parts:
+        return ""
+    return ("  [" + "；".join(parts) + "]") if short else "；" + "；".join(parts)
+
+
+def warn_self_review(s):
+    """派审核任务（包括备用接手审核）时，这个 agent 最近 24 小时内做过执行者的任务：提醒自写自审。
+    两个方向都管：审核员替执行者写过代码又去审核；执行者写完代码又替审核员审核。"""
+    if s.get("role") != "reviewer":
+        return
+    now = time.time()
+    for o in all_sessions():
+        if (o.get("agent") == s["agent"] and o.get("role") == "executor" and o.get("id") != s.get("id")
+                and now - o.get("created_at", 0) < SELF_REVIEW_WINDOW):
+            hub_note(f"警告：{s['agent']} 最近写过代码（会话 {o['id']}，目录 {o.get('cwd')}）。"
+                     "如果这次审的就是那份改动，就是自写自审，建议换审核员")
+            return
+
+
+# ---------------------------------------------------------------- commands
+def read_text_arg(a):
+    if a.text is not None:
+        return a.text
+    if a.file == "-":
+        return sys.stdin.read()
+    return Path(a.file).read_text(encoding="utf-8")
+
+
+def new_session(a, role=None):
+    """按命令行参数和配置拼出新会话的状态（不启动）。
+    role：任务的角色（备用 agent 接手别的角色的任务时用）；不给就用 agent 自己配置的角色。"""
+    if a.worktree and not a.repo:
+        sys.exit("--worktree 需要 --repo")
+    if config_mode():
+        c = get_config(a.group)
+        cfg = agent_cfg(a.agent, c.group_name)
+        d = c.role_defaults(a.agent, role)
+    else:
+        if a.group:
+            sys.exit("[hub] 没有 config/ 目录（现在按旧的 hosts.json 运行），不能用 --group")
+        c, cfg, d = None, agent_cfg(a.agent, None), {}
+    check_cli_params(a, cfg["type"], c)
+    sid = f"{a.agent}-{a.name}-{uuid.uuid4().hex[:4]}"
+    schema = a.schema or (None if a.no_schema else d.get("schema_path"))
+    s = {"id": sid, "agent": a.agent, "name": a.name, "status": "new", "native_id": None,
+         "cwd": a.cwd or a.repo or cfg["default_cwd"], "repo": a.repo, "worktree": a.worktree, "base": a.base,
+         "sandbox": a.sandbox or d.get("sandbox") or "workspace-write", "mode": a.mode or d.get("mode") or "plan",
+         "model": a.model if a.model is not None else d.get("model"),
+         "effort": a.effort if a.effort is not None else d.get("effort"),
+         "agy_settings": a.agy_settings, "codex_config": a.codex_config,
+         "rules": Path(a.rules).read_text(encoding="utf-8") if a.rules else None,
+         "schema_text": Path(schema).read_text(encoding="utf-8") if schema else None,
+         "turns": [], "created_at": time.time(), "waiter_pid": None}
+    if c is not None:  # 新字段只在用 config/ 时才加，旧方式的状态文件和以前一样
+        s.update(group=c.group_name, machine=cfg["machine"], role=role or cfg["role"], host=cfg,
+                 no_env=bool(a.no_env), no_schema=bool(a.no_schema))
+        # 能不能换一台机器做：只读的审核任务，而且没有指定目录、仓库或那台机器上的配置（材料都在提示里）
+        s["portable"] = replayable(s) and not (a.cwd or a.repo or a.agy_settings or a.codex_config)
+        if role and role != cfg["role"]:
+            s["agent_role"] = cfg["role"]  # agent 自己配置的角色，续轮核对用（任务角色在 role 里）
+        if d.get("approval"):
+            s["approval"] = d["approval"]
+        efforts = teamcfg.model_efforts(c.machines[cfg["machine"]], cfg["type"], s["model"]) if s["model"] else None
+        if s["effort"] and efforts and s["effort"] not in efforts:
+            print(f"[hub] 警告：探测记录里 {s['model']} 支持的 effort 是 {'/'.join(efforts)}，没有 {s['effort']}；"
+                  "照常传给 agent，由它自己校验（探测记录可能过期）", file=sys.stderr, flush=True)
+    elif a.no_env or a.no_schema:
+        print("[hub] 提示：没有 config/，--no-env/--no-schema 不起作用", file=sys.stderr, flush=True)
+    return s, cfg
+
+
+TYPE_ONLY = {"sandbox": "codex", "codex_config": "codex", "mode": "agy", "agy_settings": "agy"}
+
+
+def check_cli_params(a, agent_type, c):
+    """命令行参数要适用于这个 agent 的类型；--model/--effort 不能是空字符串。
+    旧方式（没有 config/）下只告警，保持以前的行为。"""
+    problems = []
+    for k in ("model", "effort"):
+        v = getattr(a, k)
+        if v is not None and not v.strip():
+            sys.exit(f"[hub] --{k} 不能是空字符串；想用 agent 自己的配置，就在 group 里写 null")
+        if v is not None and c is not None and k not in c.team["agent_types"][agent_type].get("params", []):
+            problems.append(f"--{k}（team.json 里 {agent_type} 不支持这个参数）")
+    for k, only in TYPE_ONLY.items():
+        if getattr(a, k) not in (None, [], False) and agent_type != only:
+            problems.append(f"--{k.replace('_', '-')}（只对 {only} 有效，{a.agent} 是 {agent_type}）")
+    if problems:
+        msg = "这些参数对这个 agent 不起作用：" + "；".join(problems)
+        if c is not None:
+            sys.exit(f"[hub] {msg}")
+        print(f"[hub] 警告：{msg}", file=sys.stderr, flush=True)
+
+
+def cmd_start(a):
+    s, cfg = new_session(a)
+    if s.get("group") and not a.no_fallback:
+        s, cfg = predispatch_start(a, s, cfg)
+    if s.get("group"):
+        warn_self_review(s)
+    if cfg["type"] == "agy" or s.get("fallback_from"):  # agy 的工作目录只是个空的落脚点；备用沿用原 agent 的默认目录，可能还没建
+        ensure_cwd(cfg, s["cwd"])
+    save(s)
+    print(f"[hub] 新会话 {s['id']}", file=sys.stderr, flush=True)
+    text = read_text_arg(a)
+    if (s.get("fallback_from") or {}).get("cross"):
+        text = f"{CROSS_NOTE}\n\n{text}"
+    return run_turn(s, text, wait=not a.no_wait, stall_min=a.stall_min, no_fallback=a.no_fallback)
+
+
+def refresh_host(s):
+    """续轮前核对：group 里这个 agent 必须还在、机器、类型、角色都没变，才能接着聊；
+    然后换成最新的机器配置（代理、init 改动下一轮生效）。变了就拒绝续轮：运行环境段和实际机器会对不上。"""
+    if not s.get("group"):
+        return
+    c = get_config(s["group"])
+    ag = c.agents().get(s["agent"])
+    if ag is None:
+        changed = "已从 group 里删除"
+    else:
+        diffs = [f"{k} {old} → {new}" for k, old, new in (("机器", s.get("machine"), ag["machine"]),
+                                                          ("类型", (s.get("host") or {}).get("type"), ag["type"]),
+                                                          ("角色", s.get("agent_role") or s.get("role"), ag["role"]))
+                 if old != new]
+        changed = "改了" + "、".join(diffs) if diffs else None
+    if changed:
+        sys.exit(f"[hub] group {s['group']} 里的 {s['agent']} {changed}，这个会话不能续轮（运行环境会和实际不符）。"
+                 f"请新开会话；hub read / stop 仍可用")
+    s["host"] = c.host_cfg(s["agent"])
+
+
+def cmd_send(a):
+    s = follow_chain(refresh(load(a.session)))
+    if s["status"] in ("running", "queued"):
+        sys.exit(f"{s['id']} 正在运行或排队，等这一轮结束再发（hub wait {s['id']}）")
+    if s["status"] == "uncertain":
+        sys.exit(f"{s['id']} 上一轮结果不明：先 hub read 确认，再决定是否继续")
+    if s["status"] == "quota":
+        sys.exit(f"{s['id']} 因额度中断，而且没有备用接手（见 hub read {s['id']}）。额度恢复后请新开会话，"
+                 "或者用 hub start 换别的 agent")
+    if not s.get("native_id"):
+        sys.exit(f"{s['id']} 没有拿到会话 ID（第一轮失败了？），无法接着聊，请新开会话")
+    refresh_host(s)
+    text = read_text_arg(a)
+    if s.get("group") and not a.no_fallback:
+        c = get_config(s["group"])
+        cur = {"agent": s["agent"], "model": s.get("model")}
+        x, r = pre_dispatch_pick(c, cur, s.get("portable"))  # 新的一步：不沿用上一步试过的
+        if x is None:
+            sys.exit(f"[hub] {r['error']}")
+        if cand_key(x) != cand_key(cur):
+            return takeover(s, s["turns"][-1], "replace", r["reason"], a.stall_min, text=text, pick=x,
+                            wait=not a.no_wait)
+    s.pop("tried", None)  # 新的一步（上一步若经 refresh 收尾，没走到 wait_turn 里的清空）
+    s.pop("quota_stop", None)
+    stop_mark(s, len(s["turns"]) + 1).unlink(missing_ok=True)  # 上次排队时被叫停留下的标记
+    return run_turn(s, text, wait=not a.no_wait, stall_min=a.stall_min, no_fallback=a.no_fallback)
+
+
+def cmd_wait(a):
+    s = load(a.session)
+    if a.watch:
+        return wait_turn(s, a.stall_min, watch=True)
+    if s["status"] != "running":
+        s = chain_tail(s)
+    if waiting_to_start(s):
+        return wait_turn(s, a.stall_min)
+    if s["status"] != "running":
+        s = refresh(s)
+        print(json.dumps({"session": s["id"], "status": s["status"], "note": "没有在运行的轮次" + chain_note(s)},
+                         ensure_ascii=False))
+        return 0
+    return wait_turn(s, a.stall_min)
+
+
+def cmd_read(a):
+    s = refresh(load(a.session))
+    if not s["turns"]:
+        sys.exit("还没有任何轮次")
+    turn = s["turns"][(a.turn or len(s["turns"])) - 1]
+    host = host_of(s)
+    text = host.read(turn["out"])
+    if a.raw:
+        print(text or "")
+        return 0
+    result = parse(cfg_of(s)["type"], text)
+    prompt = (STATE / "prompts" / f"{s['id']}.{turn['n']}.txt")
+    out = {"session": s["id"], "agent": s["agent"], "turn": turn["n"], "of": len(s["turns"]),
+           "turn_status": turn["status"], "session_status": s["status"], "cwd": s["cwd"],
+           "chain": chain_note(s).strip("；") or None,
+           "prompt": prompt.read_text(encoding="utf-8")[:1500] if prompt.exists() else None,
+           **{k: v for k, v in result.items() if v not in (None, [], {})}}
+    print(json.dumps(out, ensure_ascii=False, indent=1))
+    return 0
+
+
+def cmd_status(a):
+    rows = [refresh(s) for s in all_sessions()]
+    if not a.all:
+        rows = [s for s in rows if s["status"] not in ("stopped",)]
+    if not rows:
+        print("没有会话")
+        return 0
+    print(f"{'会话':<34} {'机器':<6} {'状态':<10} {'轮次':>4}  {'更新于':<8} 工作目录")
+    for s in sorted(rows, key=lambda s: s["updated_at"]):
+        print(f"{s['id']:<34} {s['agent']:<6} {s['status']:<10} {len(s['turns']):>4}  "
+              f"{time.strftime('%H:%M:%S', time.localtime(s['updated_at'])):<8} {s['cwd']}{chain_note(s, short=True)}")
+    return 0
+
+
+def pending_turn(s):
+    """正要启动、但还没记进 turns 的那一轮的序号；没有就返回 None。"""
+    last = s["turns"][-1]["status"] if s["turns"] else None
+    if s["status"] in ("queued", "new") or s["status"] == "running" and last not in ("launching", "running"):
+        return len(s["turns"]) + 1
+    return None
+
+
+def stop_one(s):
+    """先记下"用户叫停"再杀进程：等待进程看到标记就退出，不会把被杀当成失败去换备用。
+    在状态锁里重读再写：接手的一方可能刚写下会话链，不能用旧内容盖掉。"""
+    with state_lock(s["id"]):
+        s = load(s["id"])
+        n = pending_turn(s)
+        kill = not n and s["turns"] and s["turns"][-1].get("pid") and s["status"] in ("running", "uncertain", "down")
+        mark = stop_mark(s, n or len(s["turns"]))
+        mark.parent.mkdir(parents=True, exist_ok=True)
+        mark.touch()
+        if s["turns"] and not n:
+            s["turns"][-1]["status"] = "stopped"
+        s["status"], s["waiter_pid"] = "stopped", None
+        save(s)
+    if kill:
+        host_of(s).kill(s["turns"][-1]["pid"])
+    print(f"[hub] 已停止 {s['id']}（已经做了的改动不会撤销）")
+
+
+def cmd_stop(a):
+    s = load(a.session)
+    stop_one(s)
+    done = {s["id"]}
+    while True:  # 停的过程中链尾可能又换了人，一直停到没有新的为止
+        tail = chain_tail(load(a.session))
+        if tail["id"] in done or tail["status"] not in ("running", "queued", "new"):
+            return 0
+        hub_note(f"{s['id']} 已由 {tail['id']} 接手，一起停止")
+        stop_one(tail)
+        done.add(tail["id"])
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    def text_args(sp):
+        g = sp.add_mutually_exclusive_group(required=True)
+        g.add_argument("--text")
+        g.add_argument("--file", help="提示词文件，- 表示从 stdin 读")
+        sp.add_argument("--no-wait", action="store_true", help="启动后立即返回，不等这一轮结束")
+        sp.add_argument("--stall-min", type=float, default=20, help="这么多分钟没有新输出就提醒（0 关闭）")
+        sp.add_argument("--no-fallback", action="store_true",
+                        help="这一次不查额度、不换备用、中途额度用完也不自动接手（给不适合重跑的操作用）")
+
+    sp = sub.add_parser("start")
+    sp.add_argument("agent", help="agent 名字（config/groups/<组>.json 里的，或旧 hosts.json 里的）")
+    sp.add_argument("--group", help="用哪套 group（默认 config/active_group）；续轮自动沿用")
+    sp.add_argument("--name", required=True)
+    sp.add_argument("--cwd")
+    sp.add_argument("--repo", help="执行机器上的 git 仓库路径")
+    sp.add_argument("--worktree", action="store_true", help="为这个任务在 --repo 里新开 git worktree 和分支")
+    sp.add_argument("--base", help="worktree 从哪个提交或分支开出（默认 HEAD），例如测试者的分支")
+    sp.add_argument("--rules", help="角色与规则文件，替换角色默认规则，每一轮都附在提示词前面")
+    sp.add_argument("--schema", help="回复必须符合的 JSON Schema 文件（替换角色默认格式）")
+    sp.add_argument("--no-env", action="store_true", help="不附团队段和运行环境段")
+    sp.add_argument("--no-schema", action="store_true", help="不用角色默认的回复格式")
+    sp.add_argument("--sandbox", choices=["read-only", "workspace-write", "danger-full-access"],
+                    help="codex 的 sandbox（默认取角色配置，没有就 workspace-write）")
+    sp.add_argument("--mode", choices=["plan", "accept-edits", "auto"], help="agy 的执行模式（默认取角色配置，没有就 plan）")
+    sp.add_argument("--model", help="默认取 group 里这个 agent 的配置")
+    sp.add_argument("--effort", help="默认取 group 里这个 agent 的配置；任何值都照传，由 agent 自己校验")
+    sp.add_argument("--codex-config", action="append", metavar="KEY=VALUE", help="仅 codex：本会话的 -c 配置覆盖，可重复；不改 config.toml")
+    sp.add_argument("--agy-settings", help="仅 agy：本会话的 settings（执行机器上的 JSON 文件路径或内联 JSON），不写入配置")
+    text_args(sp)
+    sp.set_defaults(fn=cmd_start)
+
+    sp = sub.add_parser("send")
+    sp.add_argument("session")
+    text_args(sp)
+    sp.set_defaults(fn=cmd_send)
+
+    sp = sub.add_parser("wait")
+    sp.add_argument("session")
+    sp.add_argument("--stall-min", type=float, default=20)
+    sp.add_argument("--watch", action="store_true", help=argparse.SUPPRESS)  # hub 自己留的后台等待进程用
+    sp.set_defaults(fn=cmd_wait)
+
+    sp = sub.add_parser("read")
+    sp.add_argument("session")
+    sp.add_argument("--turn", type=int)
+    sp.add_argument("--raw", action="store_true")
+    sp.set_defaults(fn=cmd_read)
+
+    sp = sub.add_parser("status")
+    sp.add_argument("--all", action="store_true")
+    sp.set_defaults(fn=cmd_status)
+
+    sp = sub.add_parser("stop")
+    sp.add_argument("session")
+    sp.set_defaults(fn=cmd_stop)
+
+    a = p.parse_args()
+    if a.cmd in LEAD_QUOTA_COMMANDS:
+        lead_quota_check(getattr(a, "group", None))
+    sys.exit(a.fn(a) or 0)
+
+
+if __name__ == "__main__":
+    main()
