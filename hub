@@ -4,7 +4,7 @@
     hub start <agent> --name N (--text T | --file F) [--group G] [--repo R --worktree [--base B]] [--cwd D]
               [--rules F] [--schema F] [--no-env] [--no-schema] [--sandbox S] [--mode M]
               [--model M] [--effort E] [--codex-config K=V]... [--agy-settings S] [--no-wait] [--stall-min 20]
-              [--no-fallback]
+              [--no-fallback] [--read DIR]... [--diff RANGE]
     hub send  <session> (--text T | --file F) [--no-wait] [--stall-min 20] [--no-fallback]
     hub wait  <session> [--stall-min 20]
     hub read  <session> [--turn N] [--raw]
@@ -328,11 +328,80 @@ def build_command(s, cfg, turn):
         argv += ["--effort", s["effort"]]
     if s.get("agy_settings"):
         argv += ["--settings", s["agy_settings"]]
+    for d in review_dirs(s):  # 无人值守的 agy 只能读工作区里的文件：把要读的目录加进工作区（仍然只读，写和命令照样被拒）
+        argv += ["--add-dir", d]
     if s.get("schema_remote"):
         argv += ["--json-schema", s["schema_remote"]]
     if turn["n"] > 1:
         argv += ["--conversation", s["native_id"]]
     return " ".join(q(a) for a in argv) + f" -p \"$(cat {q(turn['prompt'])})\""
+
+
+def review_dirs(s):
+    """agy 这一轮要额外能读的目录：--read 给的，加上 --diff 生成的文件所在的目录。"""
+    dirs = list(s.get("read_dirs") or [])
+    if s.get("repo") and s["repo"] != s.get("cwd"):  # 工作区是别的目录（--cwd、--worktree）时，仓库要单独放开
+        dirs.append(s["repo"])
+    if s.get("diff_file"):
+        dirs.append(os.path.dirname(s["diff_file"]))
+    return list(dict.fromkeys(dirs))
+
+
+DIFF_SCRIPT = """set -e
+for d in {dirs}; do [ -d "$d" ] || {{ echo "目录不存在：$d" >&2; exit 3; }}; done
+mkdir -p {outdir}
+cd {repo}
+{{ printf '%s\\n\\n## 提交（最多 100 条）\\n' {header}; git log --oneline -n 100 {range} -- 2>/dev/null || true
+   printf '\\n## 改动统计\\n'; git diff --stat {range} --; printf '\\n## diff\\n'; git diff {range} --; }} > {out}
+"""
+CHECK_DIRS = """for d in {dirs}; do [ -d "$d" ] || {{ echo "目录不存在：$d" >&2; exit 3; }}; done
+"""
+
+
+def make_diff(s, host):
+    """--diff：在代码所在的机器上用 git 生成 diff 文件，审核员自己读。负责人不用读、也不用贴代码。"""
+    out = f"{host.dir}/{s['id']}.review.diff"
+    header = f"# git diff {s['diff']}（仓库 {s['repo']}，由 hub 生成）"
+    script = DIFF_SCRIPT.format(dirs=" ".join(q(d) for d in [s["repo"]] + list(s.get("read_dirs") or [])),
+                                repo=q(s["repo"]), header=q(header), range=q(s["diff"]), out=q(out),
+                                outdir=q(os.path.dirname(out)))
+    try:
+        rc, _, err = host.sh(script)
+    except subprocess.TimeoutExpired as e:
+        raise Unreachable(f"生成 diff 时连接 {host.cfg.get('ssh')} 超时（{e.timeout:g} 秒）")
+    if rc == 255 and isinstance(host, Remote):
+        raise Unreachable(f"ssh 连不上 {host.cfg['ssh']}：{err.strip()}")
+    if rc:
+        raise RuntimeError(f"生成 diff 失败（git diff {s['diff']}，仓库 {s['repo']}）：{err.strip()}")
+    s["diff_file"] = out
+
+
+def check_dirs(s, host):
+    """--read、--repo 给的目录要在执行机器上真的存在：不存在就不启动，免得审核员读不到还不知道。"""
+    dirs = [d for d in [s.get("repo")] + list(s.get("read_dirs") or []) if d]
+    try:
+        rc, _, err = host.sh(CHECK_DIRS.format(dirs=" ".join(q(d) for d in dirs)))
+    except subprocess.TimeoutExpired as e:
+        raise Unreachable(f"检查目录时连接 {host.cfg.get('ssh')} 超时（{e.timeout:g} 秒）")
+    if rc == 255 and isinstance(host, Remote):
+        raise Unreachable(f"ssh 连不上 {host.cfg['ssh']}：{err.strip()}")
+    if rc:
+        raise RuntimeError(err.strip())
+
+
+def review_note(s):
+    """附在第一轮提示后面：告诉审核员去哪里读代码。"""
+    L = []
+    if s.get("diff_file"):
+        L.append(f"- 要审的改动：{s['diff_file']}（`git diff {s['diff']}` 的完整输出，含提交列表和改动统计）")
+    if s.get("repo"):
+        L.append(f"- 仓库：{s['repo']}（可以读里面任何文件，核实上下文）")
+    for d in s.get("read_dirs") or []:
+        L.append(f"- 还可以读：{d}")
+    if not L:
+        return ""
+    return ("\n\n[审核材料：hub 自动附加]\n" + "\n".join(L) +
+            "\n先读 diff 和相关代码，核实后再下结论；读不到的文件在结论里写明，不要猜。")
 
 
 def runner_script(s, cfg, turn):
@@ -591,6 +660,13 @@ def run_turn(s, text, wait=True, stall_min=20, no_fallback=False):
             if rc:
                 raise RuntimeError(f"创建 worktree 失败：{err.strip() or out.strip()}")
             s["cwd"] = wt
+        if n == 1 and s.get("diff") and not s.get("diff_file"):
+            make_diff(s, host)  # 接手的备用在同一台机器上，沿用原会话的 diff 文件
+        elif n == 1 and s.get("read_dirs") and not s.get("worktree"):
+            check_dirs(s, host)
+        if n == 1 and (s.get("diff") or s.get("read_dirs")) and not s.get("takeover_of"):
+            text = text + review_note(s)  # 接手时原请求里已经有这段
+            local_copy.write_text(text, encoding="utf-8")
         if n == 1 and s.get("schema_text"):
             s["schema_remote"] = f"{host.dir}/{s['id']}.schema.json"
             host.put(s["schema_remote"], s["schema_text"])
@@ -969,6 +1045,9 @@ def predispatch_start(a, s, cfg):
     s2, cfg2 = new_session(b, role=s["role"])
     s2["tried"] = [cand_key(cur), cand_key(x)]
     s2["portable"] = s.get("portable")
+    s2.pop("cwd_given", None)  # 沿用原 agent 的默认目录是 hub 定的，不是用户指定的：没有就建
+    if s.get("cwd_given"):
+        s2["cwd_given"] = True
     s2["fallback_from"] = {"agent": s["agent"], "reason": r["reason"], **({"cross": True} if cross else {})}
     hub_note(f"改派给 {cand_name(c, x)}，按{ROLE_CN.get(s['role'], s['role'])}的角色运行")
     return s2, cfg2
@@ -1184,8 +1263,8 @@ def takeover(s, turn, kind, reason, stall_min, result=None, text=None, pick=None
     if new.get("agent_role"):
         hub_note(f"注意：{x['agent']} 平时是{ROLE_CN.get(new['agent_role'], new['agent_role'])}，"
                  f"这次按{ROLE_CN.get(new['role'], new['role'])}的规则和权限运行（只作用于这个会话）")
-    if cross or new["host"]["type"] == "agy":
-        ensure_cwd(new["host"], new["cwd"])
+    if cross or new["host"]["type"] == "agy" and not new.get("cwd_given"):
+        ensure_cwd(new["host"], new["cwd"])  # 换了机器用的是备用自己的默认目录
     return run_turn(new, prompt, wait=wait, stall_min=stall_min)
 
 
@@ -1323,6 +1402,13 @@ def new_session(a, role=None):
     role：任务的角色（备用 agent 接手别的角色的任务时用）；不给就用 agent 自己配置的角色。"""
     if a.worktree and not a.repo:
         sys.exit("--worktree 需要 --repo")
+    if getattr(a, "diff", None) and not a.repo:
+        sys.exit("--diff 需要 --repo（在哪个仓库里生成 diff）")
+    if getattr(a, "diff", None) and not a.repo.startswith("/"):
+        sys.exit(f"--repo 要写执行机器上的绝对路径：{a.repo}")
+    for d in getattr(a, "read", None) or []:
+        if not d.startswith("/"):
+            sys.exit(f"--read 要写执行机器上的绝对路径：{d}")
     if config_mode():
         c = get_config(a.group)
         cfg = agent_cfg(a.agent, c.group_name)
@@ -1332,6 +1418,8 @@ def new_session(a, role=None):
             sys.exit("[hub] 没有 config/ 目录（现在按旧的 hosts.json 运行），不能用 --group")
         c, cfg, d = None, agent_cfg(a.agent, None), {}
     check_cli_params(a, cfg["type"], c)
+    if c is None and (getattr(a, "read", None) or getattr(a, "diff", None)):
+        sys.exit("[hub] --read / --diff 需要 config/（现在按旧的 hosts.json 运行）")
     sid = f"{a.agent}-{a.name}-{uuid.uuid4().hex[:4]}"
     schema = a.schema or (None if a.no_schema else d.get("schema_path"))
     s = {"id": sid, "agent": a.agent, "name": a.name, "status": "new", "native_id": None,
@@ -1347,7 +1435,14 @@ def new_session(a, role=None):
         s.update(group=c.group_name, machine=cfg["machine"], role=role or cfg["role"], host=cfg,
                  no_env=bool(a.no_env), no_schema=bool(a.no_schema))
         # 能不能换一台机器做：只读的审核任务，而且没有指定目录、仓库或那台机器上的配置（材料都在提示里）
-        s["portable"] = replayable(s) and not (a.cwd or a.repo or a.agy_settings or a.codex_config)
+        s["portable"] = replayable(s) and not (a.cwd or a.repo or a.agy_settings or a.codex_config
+                                                or getattr(a, "read", None) or getattr(a, "diff", None))
+        if getattr(a, "read", None):
+            s["read_dirs"] = list(dict.fromkeys(a.read))
+        if getattr(a, "diff", None):
+            s["diff"] = a.diff
+        if a.cwd or a.repo:
+            s["cwd_given"] = True  # 用户指定的目录：不存在就报错，绝不替它建
         if role and role != cfg["role"]:
             s["agent_role"] = cfg["role"]  # agent 自己配置的角色，续轮核对用（任务角色在 role 里）
         if d.get("approval"):
@@ -1390,8 +1485,8 @@ def cmd_start(a):
         s, cfg = predispatch_start(a, s, cfg)
     if s.get("group"):
         warn_self_review(s)
-    if cfg["type"] == "agy" or s.get("fallback_from"):  # agy 的工作目录只是个空的落脚点；备用沿用原 agent 的默认目录，可能还没建
-        ensure_cwd(cfg, s["cwd"])
+    if (cfg["type"] == "agy" or s.get("fallback_from")) and not s.get("cwd_given"):
+        ensure_cwd(cfg, s["cwd"])  # agy 的默认目录只是个空的落脚点；备用沿用原 agent 的默认目录，可能还没建
     save(s)
     print(f"[hub] 新会话 {s['id']}", file=sys.stderr, flush=True)
     text = read_text_arg(a)
@@ -1572,6 +1667,10 @@ def main():
     sp.add_argument("--effort", help="默认取 group 里这个 agent 的配置；任何值都照传，由 agent 自己校验")
     sp.add_argument("--codex-config", action="append", metavar="KEY=VALUE", help="仅 codex：本会话的 -c 配置覆盖，可重复；不改 config.toml")
     sp.add_argument("--agy-settings", help="仅 agy：本会话的 settings（执行机器上的 JSON 文件路径或内联 JSON），不写入配置")
+    sp.add_argument("--read", action="append", metavar="DIR",
+                    help="审核员可以读这个目录（执行机器上的绝对路径，可重复）。只放开读，写和命令仍被拒")
+    sp.add_argument("--diff", metavar="RANGE",
+                    help="配合 --repo：hub 在执行机器上生成 git diff RANGE（比如 main..feature）存成文件，附上路径让审核员自己读")
     text_args(sp)
     sp.set_defaults(fn=cmd_start)
 

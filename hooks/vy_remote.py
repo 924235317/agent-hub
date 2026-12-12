@@ -225,11 +225,28 @@ def to_remote(cmd, server):
     return cmd
 
 
-def remote_cwd(cwd, server):
+def first_mentioned_remote(cmd, server):
+    """命令文本里最先出现的那个挂载目录（本地别名或远程路径都算）对应的远程目录；一个都没出现时返回 None。
+    路径两侧都要求边界：前面不能紧跟路径字符（避免 /tmp/x/workspace/proj 这种更长路径的后缀被当成远程目录），
+    后面紧跟的是结尾、"/" 或非路径字符（避免 codes/vy 命中 codes/vy_other）。
+    同一位置命中多个时取更长的那个；再相同时按 mappings 的顺序。"""
+    best = None  # (位置, -匹配长度, 映射序号)
+    for idx, (local, remote) in enumerate(server.mappings):
+        for alias in local_aliases(local) + [remote]:
+            m = re.search(r"(?<![\w./~$-])" + re.escape(alias) + r"(?![\w.-])", cmd)
+            if m:
+                key = (m.start(), -len(alias), idx)
+                if best is None or key < best:
+                    best = key
+    return server.mappings[best[2]][1] if best else None
+
+
+def remote_cwd(cwd, server, cmd):
+    """远程起始目录：cwd 在挂载目录下就用对应的远程目录；否则用命令里最先提到的挂载目录；都没有才用默认（第一个）。"""
     for local, remote in server.mappings:
         if under(cwd, local):
             return remote + os.path.normpath(cwd)[len(local):]
-    return server.mappings[0][1]
+    return first_mentioned_remote(cmd, server) or server.mappings[0][1]
 
 
 def tokens_and_bases(cmd, cwd):
@@ -356,7 +373,7 @@ def route_bash(proto):
         proto.allow()
 
     server = involved[0]
-    rcwd = remote_cwd(cwd, server)
+    rcwd = remote_cwd(cwd, server, cmd)
     script = "cd " + shlex.quote(rcwd) + " && " + to_remote(cmd, server)
     b64 = base64.b64encode(script.encode()).decode()
     new_cmd = (f"ssh -o BatchMode=no -o ConnectTimeout=15 -o LogLevel=error {server.host} "

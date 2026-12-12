@@ -64,7 +64,7 @@ def ns(**kw):
     base = dict(agent=None, name="t", cwd=None, repo=None, worktree=False, base=None, group="fb", rules=None,
                 schema=None, no_env=False, no_schema=False, sandbox=None, mode=None, model=None, effort=None,
                 codex_config=None, agy_settings=None, text="TASK CARD: do X", file=None, no_wait=False, stall_min=20,
-                no_fallback=False, session=None, watch=False)
+                no_fallback=False, session=None, watch=False, read=None, diff=None)
     base.update(kw)
     return argparse.Namespace(**base)
 

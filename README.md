@@ -24,7 +24,8 @@
 ```bash
 hub start <agent> --name N (--text T | --file F) [--group G] [--repo R --worktree [--base B]] [--cwd D] \
           [--rules F] [--schema F] [--no-env] [--no-schema] [--sandbox S] [--mode M] [--model M] [--effort E] \
-          [--codex-config K=V]... [--agy-settings S] [--no-wait] [--stall-min 20] [--no-fallback]
+          [--codex-config K=V]... [--agy-settings S] [--no-wait] [--stall-min 20] [--no-fallback] \
+          [--read DIR]... [--diff RANGE]          # 后两个给审核员：放开读目录；配合 --repo 由 hub 生成 diff 文件
 hub send  <会话> (--text T | --file F) [--no-wait] [--stall-min 20] [--no-fallback]   # 同一会话的下一轮（codex: exec resume；agy: --conversation）
 hub wait  <会话> [--stall-min 20]          # 重新等待正在跑的一轮
 hub read  <会话> [--turn N] [--raw]        # 读某一轮的回复、命令、改动的文件
@@ -38,6 +39,7 @@ hub stop  <会话>                          # 停止（已做的改动不撤销�
 - `--rules`、`--schema`：替换角色默认的规则和回复格式。`--no-env` 不附团队段和运行环境段。
 - `--codex-config K=V`：只对 codex 有效，原样传给 `codex exec -c`，可以重复多次。只作用于这一个会话，不改 config.toml。例如加上 `--codex-config features.memories=false`，就能让这个会话不读写 ~/.codex/memories。
 - `--agy-settings`：只对 agy 有效，原样传给 `agy --settings`，可以是执行机器上的文件路径，也可以是内联 JSON。只作用于这一个会话。典型用法是在无人值守的 plan 模式下给只读命令开白名单：`{"permissions":{"allow":["command(ls)","command(grep)"]}}`。
+- `--diff <提交范围>`（配合 `--repo`）、`--read <目录>`：给审核员用。`--diff` 让 hub 在执行机器上运行 `git diff <提交范围>`，把输出（含提交列表和改动统计）存成文件，并把路径附在第一轮提示后面；`--read` 放开额外目录的读权限，可以写多个。负责人在提示里只写目的、背景和重点，不用把代码贴进去。路径都写执行机器上的绝对路径。带了这两个参数的任务只能换同一台机器上的备用。
 - `start` / `send` 默认**一直等到这一轮结束**才退出，并打印回复摘要。负责人把它放到后台运行，结束时会收到通知。
 - 配置了挂载目录时，**命令必须以 hub 的完整路径开头**。路由 hook 只在开头认出它，才会在本机执行；前面加了 `sleep`、`cd` 之类的命令，就会被当成普通命令转到远程执行。
 
@@ -71,7 +73,7 @@ hub stop  <会话>                          # 停止（已做的改动不撤销�
 
 用 `config/` 时才有。各 agent 的备用写在 group 里：`"fallback": ["agy-gpu1"]`，可以互为备用：
 - 同一台机器上的任何 agent 都可以；
-- 另一台机器上的，只限审核员给审核员当备用，而且只接"可以换机器"的任务：只读的审核任务，没有 `--cwd`、`--repo`、`--agy-settings`、`--codex-config`。换了机器就用备用自己的派活目录，提示里会说明"读不到的路径要明说"。
+- 另一台机器上的，只限审核员给审核员当备用，而且只接"可以换机器"的任务：只读的审核任务，没有 `--cwd`、`--repo`、`--diff`、`--read`、`--agy-settings`、`--codex-config`。换了机器就用备用自己的派活目录，提示里会说明"读不到的路径要明说"。
 
 **什么算不可用**（只看错误事件、错误字段和 stderr 的错误行，不看 agent 的回复正文）：
 
@@ -155,6 +157,7 @@ hub stop  <会话>                          # 停止（已做的改动不撤销�
 
 ## 已知注意点
 
-- agy 在无人值守模式下无法请求批准，需要权限的工具调用会被自动拒绝，被拒后可能什么都不输出。审核员规则里要求它不运行命令，材料直接写进提示。
+- agy 在无人值守模式下无法请求批准，需要权限的工具调用会被自动拒绝，被拒后可能什么都不输出。审核员规则里要求它只读文件、不运行命令。
+- 无人值守的 agy 只能读自己工作区（会话的工作目录）里的文件。要它读别处，派活时用 `--read <目录>`（hub 转成 `agy --add-dir`）；`--repo` 给的仓库本身就是工作区。只放开读，写文件和命令仍然被拒。codex 在只读沙箱里本来就能读任何文件。
 - 无人值守的 agy 没有专门的搜索工具，只能通过 `run_command` 搜索。
 - macOS 默认没有 `timeout` 和 `setsid`，hub 会按机器文件里的探测结果处理。
