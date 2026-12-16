@@ -30,6 +30,7 @@ hub send  <会话> (--text T | --file F) [--no-wait] [--stall-min 20] [--no-fall
 hub wait  <会话> [--stall-min 20]          # 重新等待正在跑的一轮
 hub read  <会话> [--turn N] [--raw]        # 读某一轮的回复、命令、改动的文件
 hub status [--all]                         # 所有会话一览
+hub web   [--port 8765] [--root DIR] [--show-url] [--new-token]   # 网页配置界面（见下文"网页配置"）
 hub stop  <会话>                          # 停止（已做的改动不撤销）
 ```
 
@@ -52,13 +53,31 @@ hub stop  <会话>                          # 停止（已做的改动不撤销�
 | `hooks/vy_remote.py` | 路由 hook：挂载目录里的命令转到对应机器执行（Claude Code 下同时拦 Bash 和 Grep/Glob）；支持 Claude Code 和 agy 两种协议，配置有问题时 fail-closed | 是 |
 | `install.py`、`wizard.py`、`teamcfg.py` | 安装器、向导和探测、配置加载与渲染 | 是 |
 | `config.example/` | 脱敏的配置示例 | 是 |
-| `config/` | 你的配置：`machines/`、`groups/`、`active_group` | 否 |
+| `config/` | 你的配置：`machines/`、`groups/`、`active_group`；网页写的 `team.local.json`（角色权限覆盖）、`prompts/<角色>.md`（提示词覆盖）、`backups/`（网页保存前的批次备份） | 否 |
+| `webui.py`、`web/index.html` | 网页配置界面 | 是 |
 | `.hub/sessions/<会话>.json` | 每个会话一个状态文件：group、agent、机器、开会话时的机器配置快照、会话 ID、轮次、状态 | 否 |
 | `.hub/prompts/`、`.hub/turns/` | 每一轮提问的原文；本机 agent 每一轮的输出 | 否 |
 | `.hub/quota/` | 额度查询的缓存、"已撞上限"和"不可用"的标记 | 否 |
 | `.hub/watch/`、`.hub/stops/` | 后台等待进程的输出；`hub stop` 留下的标记 | 否 |
 | `<机器>:~/.agent-hub/turns/` | 远程每一轮的输出、stderr、退出码、启动脚本 | — |
 | `<机器>:~/.agent-hub/wt/<会话>` | 任务的 git worktree（分支 `hub/<会话>`） | — |
+
+## 网页配置
+
+```bash
+hub web                 # 打印 http://127.0.0.1:8765/#token=...，Ctrl-C 停止
+hub web --show-url      # 只打印网址（口令固定，存在 config/web.token，可以存成书签）
+hub web --new-token     # 换口令，旧网址立即失效
+ssh -L 8765:127.0.0.1:8765 <这台机器>   # 从别的电脑访问时先建端口转发，再打开上面的网址
+```
+
+- 能改：当前 group 的 agent（角色、模型、effort、并发、工作目录、备用顺序，增删 agent）、每种 agent 类型的**默认模型**、负责人的备用、当前用哪个 group、角色权限、角色提示词（执行者、审核员、负责人）。
+- 不在网页改：机器配置（连接、代理、挂载，用 `install.py`）；负责人的类型、名字、工作目录；回复格式和负责人适配段。
+- **默认模型**：group 里写 `"defaults": {"codex": {"model": "...", "effort": "..."}}`，agent 的 `model`/`effort` 写 `"default"` 就用它。加载配置时就换成实际值，hub 其他地方看到的都是实际模型名。
+- **角色权限、提示词的覆盖**写在 `config/team.local.json`、`config/prompts/<角色>.md`，不改仓库里的 `team.json` 和模板；"恢复默认"就是删掉覆盖文件。`team.local.json` 只能改 codex 的 sandbox/approval 和 agy 的 mode。
+- 保存前用 hub 自己的校验检查、预览要改的每个文件；校验不过不写任何文件。配置在打开页面后被别人改过，保存会被拒绝（409）。每次保存、切换、恢复前把涉及的文件备份成一批，保留最近 20 批。
+- 生效：新开的会话全部生效；已有会话续轮时，角色提示词、并发上限、备用生效，模型、effort、权限沿用开会话时的设置；用 `--rules` 开的会话不受提示词修改影响。保存时同时重新生成负责人说明文件和路由 hook（相当于 `install.py --only hook` 和 `--only lead`）。
+- 安全：只监听 127.0.0.1，只接受 Host 为 localhost/127.0.0.1/[::1] 的请求；所有接口都要口令（放在网址 `#` 后面，不进服务器日志，页面加载后从地址栏去掉）。口令固定存在 `config/web.token`（权限 0600），第一次启动时生成；`--new-token` 换口令，开着的服务马上生效。
 
 ## 可靠性
 

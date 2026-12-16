@@ -1,5 +1,6 @@
 {
   "type": "object",
+  "additionalProperties": false,
   "required": ["verdict", "issues", "additions", "questions"],
   "properties": {
     "verdict": {"type": "string", "enum": ["approve", "revise"]},
@@ -7,6 +8,7 @@
       "type": "array",
       "items": {
         "type": "object",
+        "additionalProperties": false,
         "required": ["severity", "where", "problem", "suggestion"],
         "properties": {
           "severity": {"type": "string", "enum": ["high", "med", "low"]},

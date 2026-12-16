@@ -10,6 +10,7 @@
     hub read  <session> [--turn N] [--raw]
     hub status [--all]
     hub stop  <session>
+    hub web   [--port 8765] [--root DIR] [--show-url] [--new-token]   # 网页配置界面，只监听 127.0.0.1
 
 设计（详见 README.md）：
   * 每个任务在执行机器上后台运行（nohup，Linux 上加 setsid），ssh 断开不影响；输出逐轮落盘为文件。
@@ -1622,6 +1623,13 @@ def stop_one(s):
     print(f"[hub] 已停止 {s['id']}（已经做了的改动不会撤销）")
 
 
+def cmd_web(a):
+    sys.path.insert(0, str(ROOT))
+    import webui
+    webui.main(["--port", str(a.port)] + (["--root", a.root] if a.root else [])
+               + (["--show-url"] if a.show_url else []) + (["--new-token"] if a.new_token else []))
+
+
 def cmd_stop(a):
     s = load(a.session)
     stop_one(s)
@@ -1698,6 +1706,13 @@ def main():
     sp = sub.add_parser("stop")
     sp.add_argument("session")
     sp.set_defaults(fn=cmd_stop)
+
+    sp = sub.add_parser("web", help="网页配置界面（只监听 127.0.0.1）")
+    sp.add_argument("--port", type=int, default=8765)
+    sp.add_argument("--root", help="和 install.py --root 一样：所有文件读写到这个目录下（试用、测试用）")
+    sp.add_argument("--show-url", action="store_true", help="只打印网址（含口令），不启动")
+    sp.add_argument("--new-token", action="store_true", help="换一个新口令，打印新网址后退出")
+    sp.set_defaults(fn=cmd_web)
 
     a = p.parse_args()
     if a.cmd in LEAD_QUOTA_COMMANDS:

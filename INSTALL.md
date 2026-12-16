@@ -120,6 +120,7 @@ python3 install.py --migrate ~/work/CLAUDE.md --from 1 --to 40  # 只把第 1–
 
 | 想做的事 | 命令 |
 |---|---|
+| 用网页改 agent、默认模型、角色权限、提示词、切换 group | `hub web`，保存时自动更新负责人说明文件和 hook，不用再跑下面的命令 |
 | 改了 `config/` 里的模型、effort、并发、代理 | hub 下一轮派活就生效；负责人说明文件里的团队表也列着这些值，运行 `python3 install.py --only lead` 让它跟着更新 |
 | 增删 agent、改角色、改负责人 | `python3 install.py --only lead`（负责人说明里的团队名单要跟着变） |
 | 改了挂载目录，或换了负责人类型 | `python3 install.py --only hook`，然后 `--only lead` |

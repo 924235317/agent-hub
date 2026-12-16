@@ -77,12 +77,76 @@ def _read_json(path: Path) -> Any:
         raise ConfigError(f"{path}：不是合法的 JSON（{e}）")
 
 
-def load_team(root: Path) -> dict:
+# team.local.json 能覆盖的字段（白名单）和合法值
+LOCAL_ROLE_KEYS = {"codex": ("sandbox", "approval"), "agy": ("mode",)}
+PERM_VALUES = {"sandbox": ("read-only", "workspace-write", "danger-full-access"),
+               "approval": ("untrusted", "on-failure", "on-request", "never"),
+               "mode": ("plan", "accept-edits", "auto")}
+PROMPT_NAMES = ("executor", "reviewer", "lead")
+PROMPT_MAX = 64 * 1024
+
+
+def validate_team_local(d) -> List[str]:
+    """<cfgdir>/team.local.json：只能覆盖 roles.<角色>.codex.{sandbox,approval} 和 roles.<角色>.agy.mode。"""
+    if not isinstance(d, dict):
+        return ["顶层必须是 JSON 对象"]
+    errs = [f"不能覆盖 {k}（只能写 roles）" for k in d if k != "roles"]
+    roles = d.get("roles", {})
+    if not isinstance(roles, dict):
+        return errs + ["roles 必须是对象"]
+    for r, spec in roles.items():
+        if r not in ROLES:
+            errs.append(f"roles.{r}：角色只能是 {'/'.join(ROLES)}")
+            continue
+        if not isinstance(spec, dict):
+            errs.append(f"roles.{r}：必须是对象")
+            continue
+        for t, perms in spec.items():
+            if t not in LOCAL_ROLE_KEYS:
+                errs.append(f"roles.{r}.{t}：只能覆盖 {'/'.join(LOCAL_ROLE_KEYS)} 的权限设置（rules、schema 不能在这里改）")
+                continue
+            if not isinstance(perms, dict):
+                errs.append(f"roles.{r}.{t}：必须是对象")
+                continue
+            for k, v in perms.items():
+                if k not in LOCAL_ROLE_KEYS[t]:
+                    errs.append(f"roles.{r}.{t}.{k}：不能覆盖（{t} 只能改 {'、'.join(LOCAL_ROLE_KEYS[t])}）")
+                elif v not in PERM_VALUES[k]:
+                    errs.append(f"roles.{r}.{t}.{k}：必须是 {'/'.join(PERM_VALUES[k])} 之一，现在是 {v!r}")
+    return errs
+
+
+def merge_team_local(team: dict, local: dict) -> dict:
+    """深合并到 roles.<角色>.<类型>.<字段>，其余原样（rules、schema 跟着 team.json 走）。"""
+    out = copy.deepcopy(team)
+    for r, spec in (local.get("roles") or {}).items():
+        for t, perms in spec.items():
+            out["roles"][r].setdefault(t, {}).update(perms)
+    return out
+
+
+def load_team(root: Path, cfgdir: Optional[Path] = None, local: bool = True) -> dict:
+    """team.json，再合并 (cfgdir 或 root/config)/team.local.json（有的话）。local=False 只读 team.json。"""
     team = _read_json(root / "team.json")
     errs = validate_team(team)
     if errs:
         raise ConfigError("team.json 有问题：\n  " + "\n  ".join(errs))
+    p = (Path(cfgdir) if cfgdir else root / "config") / "team.local.json"
+    if local and p.exists():
+        d = _read_json(p)
+        errs = validate_team_local(d)
+        if errs:
+            raise ConfigError(f"{p} 有问题：\n  " + "\n  ".join(errs))
+        team = merge_team_local(team, d)
     return team
+
+
+def prompt_path(root: Path, cfgdir: Path, name: str, default: Optional[Path] = None) -> Path:
+    """角色提示词：<cfgdir>/prompts/<name>.md 存在就用它（网页改的），否则用仓库里的模板。"""
+    p = Path(cfgdir) / "prompts" / f"{name}.md"
+    if p.exists():
+        return p
+    return default or (Path(root) / "templates" / ("lead.md" if name == "lead" else f"roles/{name}.md"))
 
 
 def load_machines(cfgdir: Path) -> Dict[str, dict]:
@@ -136,8 +200,14 @@ def validate_team(team) -> List[str]:
         spec = roles.get(r)
         if not isinstance(spec, dict):
             errs.append(f"roles.{r}：缺少，或者不是对象")
-        elif "rules" not in spec:
+            continue
+        if "rules" not in spec:
             errs.append(f"roles.{r}：缺少 rules")
+        for t, keys in LOCAL_ROLE_KEYS.items():
+            for k in keys:
+                v = (spec.get(t) or {}).get(k) if isinstance(spec.get(t), dict) else None
+                if v is not None and v not in PERM_VALUES[k]:
+                    errs.append(f"roles.{r}.{t}.{k}：必须是 {'/'.join(PERM_VALUES[k])} 之一，现在是 {v!r}")
     lts = team.get("lead_types") if isinstance(team.get("lead_types"), dict) else {}
     for lt in LEAD_TYPES:
         spec = lts.get(lt)
@@ -264,6 +334,9 @@ def _validate_fallback(at: str, name: str, a: dict, agents: dict, types: dict) -
             if not _is_nonempty_str(e.get("model")):
                 errs.append(f"{w}：对象写法必须有非空的 model（只换 agent 直接写名字）")
                 continue
+            if e["model"] == DEFAULT:
+                errs.append(f"{w}：备用的 model 不能写 \"default\"（想用目标 agent 配置的模型就只写名字）")
+                continue
         elif not isinstance(e, str):
             errs.append(f"{w}：必须是 agent 名，或 {{\"agent\": 名, \"model\": 模型}}")
             continue
@@ -291,6 +364,52 @@ def _validate_fallback(at: str, name: str, a: dict, agents: dict, types: dict) -
 
 
 AGENT_REQUIRED = ("machine", "type", "role", "model", "effort", "max_running", "cwd")
+DEFAULT = "default"  # agent 的 model/effort 写这个：用 group 的 defaults 里这种类型的值
+
+
+def resolve_group(g: dict) -> dict:
+    """把 agent 的 model/effort 里的 "default" 换成 group.defaults[类型] 的值，返回新的 group（不改原对象）。
+    defaults 里没有对应值的保持 "default" 原样，由 validate_group 报错。"""
+    if not isinstance(g, dict) or not isinstance(g.get("agents"), dict):
+        return g
+    defaults = g.get("defaults") if isinstance(g.get("defaults"), dict) else {}
+    out = dict(g, agents={})
+    for name, a in g["agents"].items():
+        if isinstance(a, dict):
+            a = dict(a)
+            d = defaults.get(a.get("type")) if isinstance(defaults.get(a.get("type")), dict) else {}
+            for p in ("model", "effort"):
+                if a.get(p) == DEFAULT and p in d:
+                    a[p] = d[p]
+        out["agents"][name] = a
+    return out
+
+
+def _validate_defaults(where: str, g: dict, types: dict) -> List[str]:
+    d = g.get("defaults")
+    if d is None:
+        return []
+    if not isinstance(d, dict):
+        return [f"{where}：defaults 必须是对象，比如 {{\"codex\": {{\"model\": \"...\", \"effort\": \"...\"}}}}"]
+    errs = []
+    for t, v in d.items():
+        at = f"{where}：defaults.{t}"
+        if t not in types:
+            errs.append(f"{at}：类型 {t!r} 不在 team.json 的 agent_types 里")
+            continue
+        if not isinstance(v, dict):
+            errs.append(f"{at}：必须是对象")
+            continue
+        for p, val in v.items():
+            if p not in ("model", "effort"):
+                errs.append(f"{at}：未知字段 {p}（只能有 model、effort）")
+            elif val is not None and p not in types[t].get("params", []):
+                errs.append(f"{at}：{t} 不支持参数 {p}，只能写 null")
+            elif val == DEFAULT:
+                errs.append(f"{at}.{p}：默认值里不能再写 \"default\"")
+            elif val is not None and not _is_nonempty_str(val):
+                errs.append(f"{at}.{p}：必须是非空字符串或 null")
+    return errs
 
 
 def validate_group(gname: str, g, team: dict, machines: Dict[str, dict]) -> List[str]:
@@ -312,6 +431,9 @@ def validate_group(gname: str, g, team: dict, machines: Dict[str, dict]) -> List
     if not isinstance(agents, dict) or not agents:
         return errs + [f"{where}：agents 必须是非空的对象"]
     types = team.get("agent_types", {})
+    errs += _validate_defaults(where, g, types)
+    defaults = g.get("defaults") if isinstance(g.get("defaults"), dict) else {}
+    resolved = resolve_group(g)["agents"]
     for name, a in agents.items():
         at = f"{where}：agents.{name}"
         if name.startswith("_"):
@@ -332,6 +454,11 @@ def validate_group(gname: str, g, team: dict, machines: Dict[str, dict]) -> List
         for p in ("model", "effort"):
             if p not in a or a[p] is None:
                 continue
+            if a[p] == DEFAULT:
+                d = defaults.get(a.get("type"))
+                if not isinstance(d, dict) or p not in d:
+                    errs.append(f"{at}：{p} 写了 \"default\"，但 defaults.{a.get('type')} 里没有 {p}")
+                continue
             if not _is_nonempty_str(a[p]):
                 errs.append(f"{at}：{p} 必须是非空字符串或 null")
             elif p not in supported:
@@ -342,14 +469,14 @@ def validate_group(gname: str, g, team: dict, machines: Dict[str, dict]) -> List
             errs.append(f"{at}：cwd 必须是非空字符串")
         if "login_shell" in a and not isinstance(a["login_shell"], bool):
             errs.append(f"{at}：login_shell 必须是 true 或 false")
-        errs += _validate_fallback(at, name, a, agents, types)
+        errs += _validate_fallback(at, name, resolved[name], resolved, types)  # 按实际模型查重复、自引用
     return errs
 
 
 def group_warnings(gname: str, g: dict, machines: Dict[str, dict]) -> List[str]:
     """只告警、不拒绝的问题：探测数据可能过期，最终由 agent 的命令行自己校验。"""
     warns = []
-    for name, a in (g.get("agents") or {}).items():
+    for name, a in (resolve_group(g).get("agents") or {}).items():
         if a.get("effort") is None or a.get("model") is None:
             continue
         allowed = model_efforts(machines.get(a.get("machine")) or {}, a.get("type"), a.get("model"))
@@ -374,16 +501,18 @@ class Config:
     def __init__(self, root: Path, group: Optional[str] = None, cfgdir: Optional[Path] = None):
         self.root = Path(root)
         self.cfgdir = Path(cfgdir) if cfgdir else self.root / "config"
-        self.team = load_team(self.root)
+        self.team = load_team(self.root, self.cfgdir)
         self.machines = load_machines(self.cfgdir)
         self.group_name = group or active_group_name(self.cfgdir)
-        self.group = load_group(self.cfgdir, self.group_name)
+        self.raw_group = load_group(self.cfgdir, self.group_name)  # 原样（含 "default"），网页和团队表标注用
+        self.group = self.raw_group
         errs = []
         for n, m in self.machines.items():
             errs += validate_machine(n, m)
         errs += validate_group(self.group_name, self.group, self.team, self.machines)
         if errs:
             raise ConfigError("配置有问题：\n  " + "\n  ".join(errs))
+        self.group = resolve_group(self.raw_group)  # hub 等下游只见到实际值
         self.warnings = group_warnings(self.group_name, self.group, self.machines)
 
     @property
@@ -431,7 +560,8 @@ class Config:
         a = self.agent(name)
         role = self.team["roles"][role_name or a["role"]]
         perms = dict(role.get(a["type"]) or {})
-        return {"rules_path": str(self.root / role["rules"]),
+        rname = role_name or a["role"]
+        return {"rules_path": str(prompt_path(self.root, self.cfgdir, rname, self.root / role["rules"])),
                 "schema_path": str(self.root / role["schema"]) if role.get("schema") else None,
                 "model": a["model"], "effort": a["effort"], **perms}
 
@@ -558,8 +688,13 @@ def agents_table(cfg: "Config") -> str:
         fb = "、".join(f"`{e['agent']}`" + (f"（{e['model']}）" if e["model"] else "")
                       + ("（限审核任务）" if cfg.agents()[e["agent"]]["machine"] != a["machine"] else "")
                       for e in fallback_entries(a)) or "无"
-        rows.append(f"| `{n}` | {a['machine']} | {a['type']} | {a['role']} | {a['model'] or '用 agent 自己的配置'} "
-                    f"| {a['effort'] or '用 agent 自己的配置'} | {a['max_running']} | {fb} |")
+        raw = (getattr(cfg, "raw_group", None) or cfg.group)["agents"].get(n) or a
+
+        def show(p):
+            v = a[p] or "用 agent 自己的配置"
+            return v + "（默认）" if raw.get(p) == DEFAULT else v
+        rows.append(f"| `{n}` | {a['machine']} | {a['type']} | {a['role']} | {show('model')} "
+                    f"| {show('effort')} | {a['max_running']} | {fb} |")
     return "\n".join(rows)
 
 
@@ -607,12 +742,15 @@ def lead_ctx(cfg: "Config", hub_path: str, hook_path: str) -> dict:
                      "agents_table": agents_table(cfg), "servers_table": servers_table(cfg)}}
 
 
-def render_lead(cfg: "Config", hub_path: str, hook_path: str) -> str:
+def render_lead(cfg: "Config", hub_path: str, hook_path: str, lead_template: Optional[str] = None) -> str:
     """负责人说明文件的标记段正文：通用负责人规则 + 这类负责人的适配器；
-    有远程挂载目录时，再加上适配器的路由约定（<adapter>.routing.md）。"""
+    有远程挂载目录时，再加上适配器的路由约定（<adapter>.routing.md）。
+    lead_template：用这段文本代替负责人规则文件（网页预览、保存前在内存里渲染）。"""
     ctx = lead_ctx(cfg, hub_path, hook_path)
     lt = cfg.team["lead_types"][cfg.lead["type"]]
-    parts = [render((cfg.root / "templates" / "lead.md").read_text(encoding="utf-8"), ctx, strict=True),
+    if lead_template is None:
+        lead_template = prompt_path(cfg.root, cfg.cfgdir, "lead").read_text(encoding="utf-8")
+    parts = [render(lead_template, ctx, strict=True),
              render((cfg.root / lt["adapter"]).read_text(encoding="utf-8"), ctx, strict=True)]
     routing = cfg.root / lt["adapter"].replace(".md", ".routing.md")
     if cfg.mounted_dirs() and routing.exists():

@@ -429,7 +429,7 @@ class Wizard:
             raise WizardError("还没有机器配置：先运行 install.py --only machines")
         self.ask_lead(g)
         self.ask_agents(g, ms)
-        team = teamcfg.load_team(ROOT)
+        team = teamcfg.load_team(ROOT, local=False)  # 向导只用类型和角色名，不受本地覆盖影响（--root 时也不读真实文件）
         errs = teamcfg.validate_group(gname, g, team, ms)
         if errs:
             raise WizardError("group 配置有问题：" + "；".join(errs))
@@ -442,7 +442,7 @@ class Wizard:
 
     def ask_lead(self, g: dict):
         lead = dict(g.get("lead") or {})
-        team = teamcfg.load_team(ROOT)
+        team = teamcfg.load_team(ROOT, local=False)
         opts = [(t, f"{t}（{'完整支持' if s.get('status') == 'supported' else '实验性'}）")
                 for t, s in team["lead_types"].items()]
         t = self.ask.choose("负责人用哪种 agent？", opts, lead.get("type") or "claude-code")
@@ -490,7 +490,7 @@ class Wizard:
 
     def ask_agents(self, g: dict, ms: Dict[str, dict]):
         agents = dict(g.get("agents") or {})
-        team = teamcfg.load_team(ROOT)
+        team = teamcfg.load_team(ROOT, local=False)
         for name, mname, t in self.candidates(g, ms):
             old = agents.get(name)
             m = ms.get(mname)

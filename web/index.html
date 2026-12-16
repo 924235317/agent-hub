@@ -1,0 +1,480 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>agent-hub 配置</title>
+<style>
+  :root { --bg:#f7f7f5; --card:#fff; --ink:#1f2328; --mute:#6a737d; --line:#e3e3e0; --acc:#2f6feb; --bad:#c62828; --ok:#2e7d32; --warn:#9a6700; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#16181b; --card:#1f2226; --ink:#e6e6e6; --mute:#9aa0a6; --line:#30343a; --acc:#6ea0ff; --bad:#ff7b72; --ok:#56d364; --warn:#e3b341; } }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--ink); font:14px/1.5 -apple-system, "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", sans-serif; }
+  header { position:sticky; top:0; z-index:5; background:var(--card); border-bottom:1px solid var(--line); padding:10px 20px; display:flex; gap:12px; align-items:center; flex-wrap:wrap; }
+  header h1 { font-size:16px; margin:0 12px 0 0; }
+  main { max-width:1200px; margin:0 auto; padding:16px 20px 80px; }
+  section { background:var(--card); border:1px solid var(--line); border-radius:8px; padding:14px 16px; margin:14px 0; }
+  section h2 { font-size:15px; margin:0 0 8px; }
+  .hint { color:var(--mute); font-size:12.5px; margin:4px 0 10px; }
+  table { border-collapse:collapse; width:100%; }
+  th, td { border-bottom:1px solid var(--line); padding:5px 6px; text-align:left; vertical-align:top; }
+  th { font-weight:600; font-size:12.5px; color:var(--mute); white-space:nowrap; }
+  input, select, textarea { font:inherit; color:inherit; background:var(--bg); border:1px solid var(--line); border-radius:5px; padding:3px 6px; }
+  input:focus, select:focus, textarea:focus { outline:2px solid var(--acc); outline-offset:-1px; }
+  input.num { width:56px; } input.w-s { width:110px; } input.w-m { width:150px; } input.w-l { width:230px; }
+  textarea { width:100%; min-height:320px; font-family:ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size:12.5px; }
+  button { font:inherit; border:1px solid var(--line); background:var(--card); color:var(--ink); border-radius:5px; padding:4px 10px; cursor:pointer; }
+  button.primary { background:var(--acc); border-color:var(--acc); color:#fff; }
+  button.danger { color:var(--bad); }
+  button:disabled { opacity:.5; cursor:default; }
+  .tabs { display:flex; gap:6px; margin-bottom:8px; }
+  .tabs button.on { border-color:var(--acc); color:var(--acc); font-weight:600; }
+  .badge { font-size:12px; padding:1px 7px; border-radius:10px; border:1px solid var(--line); color:var(--mute); }
+  .badge.on { color:var(--warn); border-color:var(--warn); }
+  .msg { white-space:pre-wrap; margin:6px 0; }
+  .msg.err { color:var(--bad); } .msg.ok { color:var(--ok); } .msg.warn { color:var(--warn); }
+  pre.diff { background:var(--bg); border:1px solid var(--line); border-radius:5px; padding:8px; overflow:auto; max-height:360px; font-size:12px; }
+  pre.diff .a { color:var(--ok); } pre.diff .d { color:var(--bad); } pre.diff .h { color:var(--mute); }
+  .row { display:flex; gap:10px; align-items:center; flex-wrap:wrap; }
+  .ph { font-family:ui-monospace, Menlo, monospace; font-size:12px; color:var(--mute); }
+  .spacer { flex:1; }
+  #bar { position:fixed; bottom:0; left:0; right:0; background:var(--card); border-top:1px solid var(--line); padding:8px 20px; display:flex; gap:10px; align-items:center; z-index:5; }
+  #dirty { color:var(--warn); }
+</style>
+</head>
+<body>
+<header>
+  <h1>agent-hub 配置</h1>
+  <span>当前 group：</span><select id="groupSel"></select><button id="switchBtn">切换到这个 group</button>
+  <span class="spacer"></span><button id="reloadBtn">重新加载</button>
+</header>
+<main>
+  <div id="top"></div>
+
+  <section>
+    <h2>生效范围</h2>
+    <div class="hint">
+      保存后 hub 的下一条命令就读新配置：<b>新开的会话</b>（hub start、备用接手新开的会话）全部生效；
+      <b>已有会话续轮</b>（hub send）只有角色提示词、并发上限、备用列表生效，模型、effort、权限沿用开会话时的设置；启动时用 --rules 指定规则的会话不受提示词修改影响。
+      负责人说明文件（CLAUDE.md / AGENTS.md）和路由 hook 在保存时重新生成，负责人会话下次启动才读到。
+    </div>
+  </section>
+
+  <section>
+    <h2>默认模型</h2>
+    <div class="hint">agent 的模型或 effort 写 <code>default</code> 就用这里的值。"不传参数"表示用 agent 自己的配置。
+      下拉列表是各机器上 codex / agy 现在能用的模型（点"刷新可用模型"到机器上重新查，要几十秒）。</div>
+    <div class="row" style="margin-bottom:6px"><button id="refreshModels">刷新可用模型</button><span id="modelsStatus" class="hint"></span></div>
+    <table id="defaults"></table>
+  </section>
+
+  <section>
+    <h2>Agent</h2>
+    <div class="hint">模型 / effort：写名字；写 <code>default</code> 用上面的默认值；留空 = 用 agent 自己的配置。
+      备用按顺序用逗号分隔，例如 <code>agy-big, big</code>；同一个 agent 换模型写 <code>名字:模型</code>。</div>
+    <datalist id="dl-models"></datalist><datalist id="dl-models-plain"></datalist>
+    <table id="agents"></table>
+    <div class="row" style="margin-top:8px"><button id="addAgent">添加 agent</button></div>
+  </section>
+
+  <section>
+    <h2>负责人的备用</h2>
+    <div class="row" id="leadfb"></div>
+  </section>
+
+  <section>
+    <h2>角色权限</h2>
+    <div class="hint">不选就用仓库 team.json 的默认值（括号里）。改动写进 config/team.local.json，不改仓库文件。</div>
+    <table id="perms"></table>
+  </section>
+
+  <section>
+    <h2>角色提示词</h2>
+    <div class="hint">改动写进 config/prompts/&lt;角色&gt;.md；"恢复默认"会删掉它，改回仓库里的模板。可以用 <code>${...}</code> 占位符，可用的列在下面。</div>
+    <div class="tabs" id="ptabs"></div>
+    <div class="row" style="margin-bottom:6px"><span id="pbadge" class="badge"></span><span class="spacer"></span>
+      <button id="pdiff">和默认对比</button><button id="preset" class="danger">恢复默认</button></div>
+    <textarea id="ptext" spellcheck="false"></textarea>
+    <div id="pdiffout"></div>
+    <details><summary class="hint">可用的占位符</summary><div id="plist" class="ph"></div></details>
+  </section>
+
+  <section>
+    <h2>预览 / 结果</h2>
+    <div id="result" class="hint">点"预览改动"查看要改哪些文件。</div>
+  </section>
+
+  <section>
+    <h2>备份</h2>
+    <div class="hint">每次保存、切换、恢复前都会把涉及的文件备份成一批，保留最近 20 批。恢复也会先备份当前状态。</div>
+    <table id="backups"></table>
+  </section>
+</main>
+<div id="bar"><span id="dirty"></span><span class="spacer"></span>
+  <button id="previewBtn">预览改动</button><button id="saveBtn" class="primary">保存</button></div>
+
+<script>
+"use strict";
+// token 在 #token=... 里（不会发给服务器、不进日志）；存进 sessionStorage 后从地址栏去掉，刷新页面仍可用
+function takeTokenFromHash() {
+  const m = location.hash.match(/token=([\w-]+)/);
+  if (!m) return false;
+  sessionStorage.setItem("hubToken", m[1]);
+  history.replaceState(null, "", location.pathname);
+  TOKEN = m[1];
+  return true;
+}
+let TOKEN = sessionStorage.getItem("hubToken") || "";
+takeTokenFromHash();
+// 在同一个标签页里换了网址（只有 # 后面变了，浏览器不会重新加载）：拿新口令重新读
+window.addEventListener("hashchange", () => {
+  if (takeTokenFromHash() && (!dirty || confirm("已更新口令，但页面有未保存的修改。丢掉修改并重新加载？（取消则保留修改，可以直接保存）"))) load();
+});
+const $ = (id) => document.getElementById(id);
+const el = (tag, attrs = {}, ...kids) => {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (k === "on") for (const [ev, fn] of Object.entries(v)) e.addEventListener(ev, fn);
+    else if (k === "text") e.textContent = v;
+    else if (v !== undefined && v !== null && v !== false) e.setAttribute(k, v === true ? "" : v);
+  }
+  for (const c of kids.flat()) if (c != null) e.append(c);
+  return e;
+};
+let S = null;       // 服务器给的状态
+let D = null;       // 正在编辑的副本
+let curPrompt = "executor";
+let dirty = false;
+
+async function api(path, body) {
+  let r;
+  try {
+    r = await fetch(path, { method: body ? "POST" : "GET", headers: { "X-Hub-Token": TOKEN, "Content-Type": "application/json" },
+                            body: body ? JSON.stringify(body) : undefined });
+  } catch (e) {
+    return { status: 0, data: { error: "连不上服务：hub web 是否还在运行？（" + e + "）" } };
+  }
+  let data = {};
+  try { data = await r.json(); } catch (e) {}
+  return { status: r.status, data };
+}
+function setDirty(v = true) { dirty = v; $("dirty").textContent = v ? "有未保存的修改" : ""; }
+function msg(target, cls, text) { target.append(el("div", { class: "msg " + cls, text })); }
+
+function askToken(why) {
+  // 口令没有或不对（比如运行过 hub web --new-token）：在页面上粘贴网址或口令
+  const inp = el("input", { style: "width:min(520px,100%)", autocomplete: "off", spellcheck: "false", placeholder: "粘贴 hub web 打印的完整网址，或 #token= 后面的口令" });
+  let busy = false;
+  const go = async () => {
+    if (busy) return;
+    const v = inp.value.trim(), m = v.match(/token=([\w-]+)/);
+    const t = m ? m[1] : v;
+    if (!/^[\w-]+$/.test(t)) { alert("格式不对"); return; }
+    busy = true; inp.disabled = true;
+    TOKEN = t; sessionStorage.setItem("hubToken", t);
+    try { await load(); } finally { busy = false; inp.disabled = false; }
+  };
+  inp.addEventListener("keydown", (e) => { if (e.key === "Enter") go(); });
+  $("top").replaceChildren(el("section", {}, el("div", { class: "msg err", text: why }),
+    el("div", { class: "row" }, inp, el("button", { class: "primary", text: "确定", on: { click: go } }))));
+  inp.focus();
+}
+
+async function load() {
+  if (!TOKEN) { askToken("还没有口令。请粘贴网址（在这台机器上运行 hub web --show-url 可以看到）。"); return; }
+  const { status, data } = await api("/api/state");
+  if (status === 401) { askToken("口令不对：可能运行过 hub web --new-token 换了口令。请粘贴新网址（hub web --show-url 可以看到）。"); return; }
+  if (status !== 200) { $("top").replaceChildren(el("div", { class: "msg err", text: data.error || ("读取失败：" + status) })); return; }
+  S = data;
+  D = {
+    agents: structuredClone(S.group.agents),
+    defaults: Object.fromEntries(Object.entries(structuredClone(S.group.defaults || {}))
+      .map(([t, v]) => [t, { model: v.model ?? null, effort: v.effort ?? null }])),  // 页面上两项都显式写出
+    leadfb: structuredClone((S.group.lead || {}).fallback || null),
+    local: structuredClone(S.team_local || {}),
+    prompts: Object.fromEntries(Object.entries(S.prompts).map(([k, v]) => [k, { text: v.text, reset: false }])),
+  };
+  setDirty(false);
+  render();
+  const anyModels = Object.values(S.machines).some((m) => Object.values(m.models || {}).some((l) => l && l.length));
+  if (!anyModels && !autoRefreshed) { autoRefreshed = true; refreshModels(); }  // 还没查过：只在第一次打开时自动查
+}
+
+function render() {
+  const top = $("top"); top.replaceChildren();
+  (S.warnings || []).forEach((w) => msg(top, "warn", "警告：" + w));
+  // group
+  $("groupSel").replaceChildren(...S.groups.map((g) => el("option", { value: g, selected: g === S.active, text: g })));
+  renderModelLists();
+  renderDefaults(); renderAgents(); renderLeadFb(); renderPerms(); renderPrompts(); renderBackups();
+}
+function renderModelLists() {
+  const models = new Set();
+  for (const mc of Object.values(S.machines)) for (const list of Object.values(mc.models || {})) for (const x of list) if (x.id) models.add(x.id);
+  $("dl-models").replaceChildren(el("option", { value: "default" }), ...[...models].sort().map((x) => el("option", { value: x })));
+  $("dl-models-plain").replaceChildren(...[...models].sort().map((x) => el("option", { value: x })));
+}
+
+const strOrNull = (v) => (v === "" ? null : v);
+function modelsOf(type) {
+  // 用到这种 agent 的机器上的可用模型，去重：[{id, label, efforts, only}]；only = 不是每台都有时，列出有的机器
+  const used = new Set(Object.values(D.agents).filter((a) => a.type === type).map((a) => a.machine));
+  const names = Object.keys(S.machines).filter((m) => used.has(m) || !used.size);
+  const seen = new Map();
+  for (const m of names) for (const x of (S.machines[m].models || {})[type] || []) {
+    if (!x.id) continue;
+    if (!seen.has(x.id)) seen.set(x.id, { ...x, on: [] });
+    seen.get(x.id).on.push(m);
+  }
+  const withData = names.filter((m) => ((S.machines[m].models || {})[type] || []).length);
+  return [...seen.values()].map((x) => ({ ...x, only: x.on.length < withData.length ? x.on : null }));
+}
+const CUSTOM = "__custom__";
+// 下拉：不传参数 / 列表里的值 / 手动填写（不在列表里的值也能保留）
+function pick(options, value, onChange, disabled) {
+  const known = options.some((o) => o.value === value);
+  const box = el("span", { class: "row", style: "gap:4px" });
+  const s = el("select", { disabled, on: { change: () => {
+    if (s.value === CUSTOM) { inp.style.display = ""; inp.focus(); if (inp.value.trim()) onChange(inp.value.trim()); }
+    else { inp.style.display = "none"; onChange(s.value === "" ? null : s.value); }
+  } } },
+    el("option", { value: "", selected: value == null, text: "不传参数" }),
+    ...options.map((o) => el("option", { value: o.value, selected: o.value === value, text: o.text })),
+    el("option", { value: CUSTOM, selected: value != null && !known, text: "手动填写…" }));
+  const inp = el("input", { class: "w-m", value: value != null && !known ? value : "", disabled, placeholder: "名字",
+    style: value != null && !known ? "" : "display:none", on: { input: () => onChange(strOrNull(inp.value.trim())) } });
+  box.append(s, inp);
+  return box;
+}
+function renderDefaults() {
+  const t = $("defaults");
+  t.replaceChildren(el("tr", {}, el("th", { text: "类型" }), el("th", { text: "默认模型" }), el("th", { text: "默认 effort" }), el("th", { text: "" })));
+  for (const type of S.agent_types) {
+    const d = D.defaults[type];
+    const has = d !== undefined;
+    const models = modelsOf(type);
+    const effortTd = el("td");
+    const buildEffort = () => {  // effort 档位跟着所选模型变；只重建这一格，不打断模型那一格的输入
+      const cur = has ? models.find((x) => x.id === D.defaults[type].model) : null;
+      const efforts = (cur && cur.efforts) || S.common_efforts || [];
+      effortTd.replaceChildren(pick(efforts.map((x) => ({ value: x, text: x })), has ? D.defaults[type].effort : null,
+        (v) => { D.defaults[type].effort = v; setDirty(); }, !has));
+    };
+    buildEffort();
+    const modelSel = pick(models.map((x) => ({ value: x.id,
+      text: x.id + (x.label ? `（${x.label}）` : "") + (x.only ? `　只有 ${x.only.join("、")} 有` : "") })), has ? d.model : null,
+      (v) => { D.defaults[type].model = v; setDirty(); buildEffort(); }, !has);
+    const toggle = el("label", {}, el("input", { type: "checkbox", checked: has, on: { change: (e) => {
+      if (e.target.checked) D.defaults[type] = { model: null, effort: null }; else delete D.defaults[type];
+      setDirty(); renderDefaults(); } } }), " 设默认");
+    t.append(el("tr", {}, el("td", { text: type }), el("td", {}, modelSel), effortTd, el("td", {}, toggle)));
+  }
+}
+
+function fbToText(fb) { return (fb || []).map((e) => (typeof e === "string" ? e : `${e.agent}:${e.model}`)).join(", "); }
+function textToFb(s) {
+  const items = s.split(/[,，]/).map((x) => x.trim()).filter(Boolean);
+  if (!items.length) return undefined;
+  return items.map((x) => { const i = x.indexOf(":"); return i < 0 ? x : { agent: x.slice(0, i).trim(), model: x.slice(i + 1).trim() }; });
+}
+
+function renderAgents() {
+  const t = $("agents");
+  t.replaceChildren(el("tr", {}, ...["名字", "机器", "类型", "角色", "模型", "effort", "并发", "工作目录", "备用", ""].map((h) => el("th", { text: h }))));
+  const sel = (opts, val, on) => el("select", { on: { change: on } }, ...opts.map((o) => el("option", { value: o, selected: o === val, text: o })));
+  for (const [name, a] of Object.entries(D.agents)) {
+    const set = (k, v) => { a[k] = v; setDirty(); };
+    const tr = el("tr", {},
+      el("td", {}, el("b", { text: name })),
+      el("td", {}, sel(Object.keys(S.machines), a.machine, (e) => set("machine", e.target.value))),
+      el("td", {}, sel(S.agent_types, a.type, (e) => set("type", e.target.value))),
+      el("td", {}, sel(S.roles_names, a.role, (e) => set("role", e.target.value))),
+      el("td", {}, el("input", { class: "w-m", list: "dl-models", value: a.model ?? "", placeholder: "自己的配置",
+        on: { input: (e) => set("model", strOrNull(e.target.value.trim())) } })),
+      el("td", {}, el("input", { class: "w-s", value: a.effort ?? "", placeholder: "自己的配置",
+        on: { input: (e) => set("effort", strOrNull(e.target.value.trim())) } })),
+      el("td", {}, el("input", { class: "num", type: "number", min: 1, value: a.max_running,
+        on: { input: (e) => set("max_running", parseInt(e.target.value, 10) || 0) } })),
+      el("td", {}, el("input", { class: "w-l", value: a.cwd ?? "", on: { input: (e) => set("cwd", e.target.value.trim()) } })),
+      el("td", {}, el("input", { class: "w-m", value: fbToText(a.fallback), placeholder: "无",
+        on: { input: (e) => { const v = textToFb(e.target.value); if (v === undefined) delete a.fallback; else a.fallback = v; setDirty(); } } })),
+      el("td", {}, el("button", { class: "danger", text: "删除", on: { click: () => {
+        if (confirm(`删除 agent ${name}？（保存后才生效）`)) { delete D.agents[name]; setDirty(); renderAgents(); } } } })));
+    t.append(tr);
+  }
+}
+
+$("refreshModels").addEventListener("click", () => refreshModels());
+let refreshing = false, autoRefreshed = false;
+async function refreshModels() {
+  if (!S || refreshing) return;
+  refreshing = true;
+  const btn = $("refreshModels"), st = $("modelsStatus");
+  btn.disabled = true; st.textContent = "正在到各台机器上查询…";
+  const { status, data } = await api("/api/refresh_models", {});
+  btn.disabled = false; refreshing = false;
+  if (status !== 200) { st.textContent = "查询失败：" + (data.error || status); return; }
+  const parts = Object.entries(data.machines).map(([m, r]) => r.error ? `${m}：失败（${r.error}）`
+    : `${m}：` + Object.entries(r).filter(([k]) => k !== "note").map(([k, n]) => `${k} ${n} 个`).join("，") + (r.note ? `（${r.note}）` : ""));
+  st.textContent = `${data.time} 已更新。` + parts.join("；");
+  const fresh = await api("/api/state");
+  if (fresh.status === 200) { S.machines = fresh.data.machines; renderModelLists(); renderDefaults(); }  // 不重绘整页，免得打断编辑
+}
+
+$("addAgent").addEventListener("click", () => {
+  if (!S) return;
+  const name = (prompt("新 agent 的名字（字母、数字、下划线、短横线）") || "").trim();
+  if (!name) return;
+  if (!/^[A-Za-z0-9_-]+$/.test(name) || D.agents[name]) { alert("名字不合法或已存在"); return; }
+  const machine = Object.keys(S.machines)[0];
+  D.agents[name] = { machine, type: S.agent_types[0], role: "executor", model: null, effort: null, max_running: 1,
+                     cwd: `~/.agent-hub/work/${name}` };
+  setDirty(); renderAgents();
+});
+
+function renderLeadFb() {
+  const box = $("leadfb");
+  const type = D.leadfb ? D.leadfb.type : "";
+  const typeSel = el("select", { on: { change: (e) => {
+    D.leadfb = e.target.value ? { type: e.target.value, name: (D.leadfb && D.leadfb.name) || "" } : null;
+    if (D.leadfb && !D.leadfb.name) delete D.leadfb.name;
+    setDirty(); renderLeadFb(); } } },
+    el("option", { value: "", selected: !type, text: "不设备用负责人" }),
+    ...S.lead_types.filter((x) => x !== (S.group.lead || {}).type).map((x) => el("option", { value: x, selected: x === type, text: x })));
+  const nameInp = el("input", { class: "w-m", value: (D.leadfb && D.leadfb.name) || "", placeholder: "名字（可选）", disabled: !D.leadfb,
+    on: { input: (e) => { const v = e.target.value.trim(); if (v) D.leadfb.name = v; else delete D.leadfb.name; setDirty(); } } });
+  box.replaceChildren(el("span", { text: `负责人：${S.group.lead.name}（${S.group.lead.type}），工作目录 ${S.group.lead.workdir}（这三项不在网页改）。备用：` }), typeSel, nameInp);
+}
+
+function renderPerms() {
+  const t = $("perms");
+  const cols = [];
+  for (const [type, keys] of Object.entries(S.local_role_keys)) for (const k of keys) cols.push([type, k]);
+  t.replaceChildren(el("tr", {}, el("th", { text: "角色" }), ...cols.map(([ty, k]) => el("th", { text: `${ty} ${k}` }))));
+  for (const role of S.roles_names) {
+    const tr = el("tr", {}, el("td", { text: role === "executor" ? "执行者 executor" : "审核员 reviewer" }));
+    for (const [type, k] of cols) {
+      const base = ((S.roles[role] || {})[type] || {})[k];
+      const cur = (((D.local.roles || {})[role] || {})[type] || {})[k] || "";
+      const s = el("select", { on: { change: (e) => {
+        const v = e.target.value;
+        D.local.roles = D.local.roles || {};
+        const r = (D.local.roles[role] = D.local.roles[role] || {});
+        const ty = (r[type] = r[type] || {});
+        if (v) ty[k] = v; else delete ty[k];
+        if (!Object.keys(ty).length) delete r[type];
+        if (!Object.keys(r).length) delete D.local.roles[role];
+        if (!Object.keys(D.local.roles).length) delete D.local.roles;
+        setDirty(); } } },
+        el("option", { value: "", selected: !cur, text: `默认（${base ?? "未设"}）` }),
+        ...S.perm_values[k].map((v) => el("option", { value: v, selected: v === cur, text: v })));
+      tr.append(el("td", {}, s));
+    }
+    t.append(tr);
+  }
+}
+
+const PNAMES = { executor: "执行者", reviewer: "审核员", lead: "负责人" };
+function renderPrompts() {
+  $("ptabs").replaceChildren(...Object.keys(PNAMES).map((n) => el("button", { class: n === curPrompt ? "on" : "", text: PNAMES[n],
+    on: { click: () => { curPrompt = n; renderPrompts(); } } })));
+  renderBadge();
+  $("ptext").value = D.prompts[curPrompt].text;
+  $("pdiffout").replaceChildren();
+  $("plist").textContent = (S.placeholders[curPrompt] || []).map((x) => "${" + x + "}").join("  ");
+}
+function renderBadge() {
+  const p = D.prompts[curPrompt], s = S.prompts[curPrompt];
+  const overridden = !p.reset && (s.overridden || p.text !== s.text);
+  $("pbadge").textContent = p.reset ? "将恢复默认（保存后生效）" : overridden ? "已修改（用 config/prompts/" + curPrompt + ".md）" : "用默认模板";
+  $("pbadge").className = "badge" + (overridden || p.reset ? " on" : "");
+}
+$("ptext").addEventListener("input", (e) => { const p = D.prompts[curPrompt]; p.text = e.target.value; p.reset = false; setDirty(); renderBadge(); });
+$("preset").addEventListener("click", () => {
+  const p = D.prompts[curPrompt]; p.text = S.prompts[curPrompt].default; p.reset = S.prompts[curPrompt].overridden; setDirty(); renderPrompts();
+});
+$("pdiff").addEventListener("click", () => {
+  const a = S.prompts[curPrompt].default.split("\n"), b = D.prompts[curPrompt].text.split("\n");
+  $("pdiffout").replaceChildren(diffView(lineDiff(a, b)));
+});
+function lineDiff(a, b) {  // 简单 LCS 行级 diff，只用于显示
+  const n = a.length, m = b.length, L = Array.from({ length: n + 1 }, () => new Uint32Array(m + 1));
+  for (let i = n - 1; i >= 0; i--) for (let j = m - 1; j >= 0; j--) L[i][j] = a[i] === b[j] ? L[i + 1][j + 1] + 1 : Math.max(L[i + 1][j], L[i][j + 1]);
+  const out = []; let i = 0, j = 0;
+  while (i < n && j < m) { if (a[i] === b[j]) { i++; j++; } else if (L[i + 1][j] >= L[i][j + 1]) out.push("-" + a[i++]); else out.push("+" + b[j++]); }
+  while (i < n) out.push("-" + a[i++]); while (j < m) out.push("+" + b[j++]);
+  return out.length ? out.join("\n") : "（和默认相同）";
+}
+function diffView(text) {
+  const pre = el("pre", { class: "diff" });
+  for (const line of text.split("\n")) {
+    const c = line.startsWith("+") && !line.startsWith("+++") ? "a" : line.startsWith("-") && !line.startsWith("---") ? "d" : line.startsWith("@@") ? "h" : "";
+    pre.append(el("span", { class: c, text: line + "\n" }));
+  }
+  return pre;
+}
+
+function renderBackups() {
+  const t = $("backups");
+  if (!S.backups.length) { t.replaceChildren(el("tr", {}, el("td", { class: "hint", text: "还没有备份" }))); return; }
+  t.replaceChildren(el("tr", {}, el("th", { text: "时间" }), el("th", { text: "原因" }), el("th", { text: "涉及的文件" }), el("th", { text: "" })),
+    ...S.backups.map((b) => el("tr", {}, el("td", { text: b.time }), el("td", { text: b.reason }), el("td", { class: "ph", text: b.files.join("  ") }),
+      el("td", {}, el("button", { text: "恢复到这次之前", on: { click: () => restore(b) } })))));
+}
+
+function changes() {
+  const prompts = {};
+  for (const [n, p] of Object.entries(D.prompts)) {
+    const s = S.prompts[n];
+    if (p.reset) prompts[n] = null;
+    else if (p.text !== s.text) prompts[n] = p.text;
+  }
+  const local = D.local && Object.keys(D.local).length ? D.local : null;
+  return { group: { agents: D.agents, defaults: Object.keys(D.defaults).length ? D.defaults : null, lead_fallback: D.leadfb },
+           team_local: local, prompts };
+}
+
+function showResult(data, status) {
+  const box = $("result"); box.replaceChildren(); box.className = "";
+  if (status === 409) msg(box, "err", data.error);
+  if (data.error && status !== 409) msg(box, "err", data.error);
+  (data.errors || []).forEach((e) => msg(box, "err", e));
+  (data.warnings || []).forEach((w) => msg(box, "warn", "提示：" + w));
+  if (data.ok && data.written && !data.written.length) msg(box, "ok", "没有改动，没有写任何文件。");
+  else if (data.ok && data.written) msg(box, "ok", "已保存，写入了：\n" + data.written.join("\n") + "\n备份批次：" + data.backup);
+  else if (data.ok) msg(box, "ok", data.diffs.length ? "校验通过。将要修改：" : "校验通过，没有改动。");
+  for (const d of data.diffs || []) box.append(el("div", { class: "hint", text: d.file }), diffView(d.diff));
+  box.scrollIntoView({ behavior: "smooth", block: "start" });
+}
+
+$("previewBtn").addEventListener("click", async () => {
+  if (!S) return;
+  const { status, data } = await api("/api/preview", { changes: changes() });
+  showResult(data, status);
+});
+$("saveBtn").addEventListener("click", async () => {
+  if (!S) return;
+  const { status, data } = await api("/api/save", { changes: changes(), versions: S.versions });
+  if (status === 200) await load();
+  showResult(data, status);
+});
+$("switchBtn").addEventListener("click", async () => {
+  if (!S) return;
+  const name = $("groupSel").value;
+  if (name === S.active) return;
+  if (dirty && !confirm("有未保存的修改，切换后会丢掉。继续？")) return;
+  const { status, data } = await api("/api/active_group", { name, versions: S.versions });
+  if (status === 200) await load();
+  showResult(data, status);
+});
+async function restore(b) {
+  if (!confirm(`把 ${b.files.join("、")} 恢复到 ${b.time} 那次${b.reason}之前？（当前状态会先备份）`)) return;
+  const { status, data } = await api("/api/restore", { batch: b.id, versions: S.versions });
+  if (status === 200) await load();
+  showResult(data, status);
+}
+$("reloadBtn").addEventListener("click", () => { if (!dirty || confirm("丢掉未保存的修改？")) load(); });
+window.addEventListener("beforeunload", (e) => { if (dirty) { e.preventDefault(); e.returnValue = ""; } });
+load();
+</script>
+</body>
+</html>

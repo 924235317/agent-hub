@@ -161,6 +161,17 @@ class ConfigModeTest(HubEnv):
         self.assertIn("model_reasoning_effort=\"high\"", cmd)
         self.assertIn("approval_policy=\"never\"", cmd)
 
+    def test_group_default_model_reaches_command(self):
+        def f(d):
+            d["defaults"] = {"codex": {"model": "model-def", "effort": "low"}}
+            d["agents"]["gpu1"]["model"] = d["agents"]["gpu1"]["effort"] = "default"
+        self.edit("groups/default.json", f)
+        s, cfg = self.hub.new_session(ns(agent="gpu1"))
+        self.assertEqual((s["model"], s["effort"]), ("model-def", "low"))
+        cmd = self.hub.build_command(dict(s, schema_remote=None), cfg, self.turn(s))
+        self.assertIn("--model model-def", cmd)
+        self.assertNotIn("default", cmd.replace("model-def", ""))
+
     def test_null_model_effort_not_passed(self):
         s, cfg = self.hub.new_session(ns(agent="mac1"))
         self.assertIsNone(s["model"])
